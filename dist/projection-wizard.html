@@ -2701,7 +2701,7 @@ function renderResults() {
     e.stopPropagation();
     const text = btn.closest(".fmt-pane").querySelector("code").dataset.copy;
     const name = btn.dataset.fn;
-    downloadText(name, text);
+    downloadText(name, prjSingleLine(text));
     btn.textContent = "已导出"; btn.classList.add("done");
     setTimeout(() => { btn.textContent = "下载 .prj"; btn.classList.remove("done"); }, 1600);
   });
@@ -2709,6 +2709,9 @@ function renderResults() {
 }
 
 /* ---- 导出 .prj：纯前端 Blob + <a download>，不产生网络请求（宿主 CSP 里 blob: 已放行） ---- */
+/* 写进 .prj 的 WKT 必须是单行：ArcGIS Pro 读 .prj 时遇到内部换行会把整段判成 Unknown
+   （用 arcpy.Describe 实测：多行 → Unknown，单行 → 正常识别）。界面上展示仍可多行。 */
+function prjSingleLine(t) { return String(t).replace(/\s*[\r\n]+\s*/g, " ").trim(); }
 function downloadText(filename, text) {
   try {
     const blob = new Blob([text], { type: "application/octet-stream" });
@@ -2974,7 +2977,7 @@ async function runApply(rec, fc, meta) {
     layerNames.push(nm); count += g.recs.length;
     d.renames.forEach(r => { if (!allRenames.some(x => x[0] === r[0] && x[1] === r[1])) allRenames.push(r); });   // 多图层去重
     files.push({ name: nm + ".shp", data: w.shp }, { name: nm + ".shx", data: w.shx }, { name: nm + ".dbf", data: d.dbf },
-               { name: nm + ".prj", data: enc.encode(rec.wkt) }, { name: nm + ".cpg", data: enc.encode("UTF-8") });
+               { name: nm + ".prj", data: enc.encode(prjSingleLine(rec.wkt)) }, { name: nm + ".cpg", data: enc.encode("UTF-8") });
   });
   if (!files.length) throw new Error("没有能转换的要素。");
 
