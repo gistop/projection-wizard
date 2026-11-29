@@ -15,6 +15,7 @@
   - `PROJ` —— 粘进 PROJ / GDAL / QGIS / pyproj 即用
   - `WKT1（Esri）` —— ArcMap、ArcGIS Pro 3.5 及更早、shapefile 的 .prj
   - `WKT2（ISO 19162）` —— ArcGIS Pro 3.6+ 默认格式，GDAL 3+ / QGIS 3.x / PostGIS 通用
+- **一键应用到数据**：不懂 WKT 也没关系——点「应用投影」，直接把 GeoJSON / SHP 按推荐投影转换，在本机生成一份新的 Shapefile（带 .prj，拖进 QGIS / ArcGIS 坐标系就是对的），原文件不改动。
 - **参数表**：标准纬线、中央经线、原点纬度、比例因子逐项列出，不用自己去 PROJ 串里扒。
 - **投影预览**：按生成的 PROJ 串实时正算，画出经纬网、陆地轮廓与制图范围，一眼看出形变。
 - **合规底图**：内置经纬网参考模式（Natural Earth，完全离线）；可选接入高德矢量/卫星底图。
@@ -28,6 +29,12 @@
 
 <p align="center">
   <img src="docs/screenshot-geotiff.png" alt="用 GeoTIFF 影像定范围：自动识别 EPSG:32650 并反算 WGS84" width="760">
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-apply.png" alt="「应用投影」：不懂 WKT 也能直接把数据转成推荐投影，在本机生成带 .prj 的 Shapefile" width="420">
+  <br>
+  <sub>地图框选后点「应用投影」：选一份数据，直接转成推荐投影并生成新文件</sub>
 </p>
 
 ## 快速开始
@@ -104,7 +111,8 @@ A two-step, fully offline map-projection picker that outputs **PROJ strings, WKT
 
 1. Draw an extent on the map, or let a GeoJSON / SHP / **GeoTIFF** file define it (header-only read, no pixel decoding).
 2. Pick a distortion property (equal-area / conformal / equidistant / compromise).
-3. Copy the CRS definition or download a `.prj`.
+3. Hit **Apply projection** to reproject your GeoJSON/SHP into a fresh Shapefile (with .prj) — all locally, the original file is untouched.
+4. Or just copy the CRS definition / export a `.prj`.
 
 Recommendation logic is a faithful re-implementation of [Projection Wizard](https://projectionwizard.org) v2.1 by Šavrič & Jenny (CC BY). Single HTML file, no build step, no network required except optional basemap tiles.
 

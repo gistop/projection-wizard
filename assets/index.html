@@ -766,6 +766,24 @@ input[type=file]{display:none}
 #fileInfo{font-size:11px;color:var(--ok);margin-top:6px;word-break:break-word;line-height:1.5;white-space:pre-line}
 #fileInfo .fi-name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #fileInfo .fi-meta{display:block;color:var(--muted)}
+/* 「应用投影」：挂在步骤 3 标题右侧，作用于当前选中的推荐卡片 */
+.step-head .head-act{margin-left:auto;font-size:11px;padding:3px 10px;border-color:var(--accent);color:var(--accent2);white-space:nowrap}
+.step-head .head-act:hover{background:var(--accent);color:#fff}
+.step-head .head-act.busy{opacity:.55;pointer-events:none}
+/* 应用投影弹窗：地图框选 / 影像定范围时还没有可转换的数据，请用户选一份 */
+.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:2000}
+.modal-mask[hidden]{display:none}
+.modal{width:min(440px,92vw);background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:18px 20px;box-shadow:0 12px 40px rgba(0,0,0,.5)}
+.modal h3{margin:0 0 8px;font-size:15px}
+.modal p{margin:0 0 14px;color:var(--muted);font-size:12px;line-height:1.65}
+.modal p b{color:var(--text)}
+.modal .m-drop{border:1px dashed var(--border);border-radius:6px;padding:16px 14px;text-align:center;font-size:12px;transition:.15s}
+.modal .m-drop.over{border-color:var(--accent);background:rgba(0,122,204,.08)}
+.modal .m-drop button{margin:8px 0 4px}
+.modal .m-hint{font-size:10.5px;color:var(--muted);line-height:1.5}
+.modal .m-err,.modal .m-run{font-size:12px;margin-top:10px;line-height:1.5;color:var(--err)}
+.modal .m-run{color:var(--muted)}
+.modal .m-foot{display:flex;justify-content:flex-end;margin-top:14px}
 #fileInfo.err{color:var(--err)}
 /* 变形性质：紧凑选项条 + 单行说明（4 张大卡片在窄栏里太高） */
 .distortion{display:flex;gap:6px;flex-wrap:wrap}
@@ -860,7 +878,7 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 /* toast */
 #toast{position:fixed;bottom:60px;left:50%;transform:translateX(-50%);background:var(--accent);
   color:#fff;padding:8px 22px;border-radius:6px;font-size:13px;z-index:100;display:none;
-  box-shadow:0 4px 16px rgba(0,0,0,.5)}
+  box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:min(560px,86vw);text-align:center;line-height:1.5}
 #errBar{display:none;background:#5a1d1d;color:var(--err);padding:4px 14px;font-size:11px;
   font-family:Consolas,monospace}
 /* ---------- 圆形问号 + 悬浮提示（说明文字从界面收进 tip） ---------- */
@@ -966,6 +984,20 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
   </div>
 </main>
 </div>
+<div id="applyModal" class="modal-mask" hidden>
+  <div class="modal" role="dialog" aria-labelledby="applyTitle">
+    <h3 id="applyTitle">应用投影到数据</h3>
+    <p>目前只确定了范围，还没有可转换的数据。选一份你的数据，按 <b id="applyProj"></b> 转换后在本机生成一份新文件，原文件不会被改动。</p>
+    <div class="m-drop" id="applyDrop">
+      <div>把数据文件拖到这里，或</div>
+      <button id="applyPick" class="primary">选择文件</button>
+      <div class="m-hint">支持 GeoJSON（.geojson / .json）、SHP（.zip，或 .shp + .prj + .dbf 一起选）</div>
+    </div>
+    <div id="applyMsg"></div>
+    <div class="m-foot"><button id="applyCancel">取消</button></div>
+    <input id="applyInput" type="file" multiple accept=".geojson,.json,.shp,.prj,.dbf,.shx,.zip">
+  </div>
+</div>
 <div id="toast"></div>
 
 <!-- Natural Earth 110m 陆地轮廓：base36 编码内联（首点 4+4 字符绝对坐标，其后 3+3 字符增量，精度 0.02°）。
@@ -1018,9 +1050,9 @@ function normalizeLON(lng) { // 归一化到 (-180, 180]
   if (x === -180) x = 180;
   return x;
 }
-function toast(msg) {
+function toast(msg, ms) {
   const t = $("#toast"); t.textContent = msg; t.style.display = "block";
-  clearTimeout(toast._tm); toast._tm = setTimeout(() => t.style.display = "none", 1600);
+  clearTimeout(toast._tm); toast._tm = setTimeout(() => t.style.display = "none", ms || 1600);
 }
 window.addEventListener("error", e => {
   const b = $("#errBar"); b.style.display = "block";
@@ -2255,17 +2287,80 @@ function reprojectGeom(geom, proj) {
   return g;
 }
 
+/* 把文件解析成 WGS84 的 FeatureCollection——「文件定范围」与「应用投影」共用这一段 */
+async function loadVectorFiles(arr) {
+  const zip = arr.find(f => /\.zip$/i.test(f.name));
+  let fc = null, srcNote = "", fmt = "geojson", baseName = "data";
+  const stem = n => (n || "").replace(/\.[^.]+$/, "") || "data";
+  if (zip) {
+    await ensureShp();
+    const data = await zip.arrayBuffer();
+    const res = await shp(data);
+    const feats = Array.isArray(res) ? res.flatMap(x => x.features || []) : (res.features || []);
+    fc = { type: "FeatureCollection", features: feats };
+    srcNote = zip.name + "（ZIP 含 SHP）"; fmt = "shp"; baseName = stem(zip.name);
+  } else {
+    const shpF = arr.find(f => /\.shp$/i.test(f.name));
+    if (shpF) {
+      await ensureShp();
+      const prjF = arr.find(f => /\.prj$/i.test(f.name));
+      const dbfF = arr.find(f => /\.dbf$/i.test(f.name));
+      const prj = prjF ? await prjF.text() : null;
+      const geoms = shp.parseShp(await shpF.arrayBuffer(), prj);
+      const props = dbfF ? shp.parseDbf(await dbfF.arrayBuffer()) : null;
+      fc = { type: "FeatureCollection", features: geoms.map((g, i) => ({ type: "Feature", geometry: g, properties: (props && props[i]) || {} })) };
+      srcNote = arr.map(f => f.name).join(", ") + (prj ? "（含 PRJ）" : "（无 PRJ）");
+      fmt = "shp"; baseName = stem(shpF.name);
+      // 投影坐标系 → 转 WGS84
+      if (prj && /PROJCS/i.test(prj)) {
+        await ensureGeoLibs();
+        const p = proj4(prj, "EPSG:4326");
+        fc.features.forEach(f => { f.geometry = reprojectGeom(f.geometry, p); });
+        srcNote += " · 已重投影至 WGS84";
+      }
+      if (!prj) {
+        // 无 PRJ：检测坐标量级
+        let degLike = true;
+        fc.features.slice(0, 50).forEach(f => walkCoords(f.geometry, c => { if (Math.abs(c[0]) > 181 || Math.abs(c[1]) > 91) degLike = false; }));
+        if (!degLike) throw new Error("SHP 坐标为投影坐标系但缺少 .prj 文件，无法确定基准。请连同 .prj 一起选择。");
+      }
+    } else {
+      const gj = arr.find(f => /\.(geo)?json$/i.test(f.name));
+      if (gj) {
+        let j;
+        try { j = JSON.parse(await gj.text()); }
+        catch (e) { throw new Error("「" + gj.name + "」不是有效的 GeoJSON（JSON 解析失败），请检查文件是否导出完整。"); }
+        if (!j || typeof j !== "object" || !j.type) throw new Error("「" + gj.name + "」看起来不是 GeoJSON 数据（缺少 type 字段）。");
+        fc = j.type === "FeatureCollection" ? j : { type: "FeatureCollection", features: j.type === "Feature" ? [j] : [{ type: "Feature", geometry: j, properties: {} }] };
+        srcNote = gj.name; baseName = stem(gj.name);
+        let degLike = true;
+        fc.features.slice(0, 200).forEach(f => f.geometry && walkCoords(f.geometry, c => { if (Math.abs(c[0]) > 181 || Math.abs(c[1]) > 91) degLike = false; }));
+        if (!degLike) {
+          // 尝试 crs 成员（EPSG:3857 等常见）
+          const crsName = (j.crs && j.crs.properties && j.crs.properties.name) || "";
+          if (/3857|900913/i.test(crsName)) {
+            await ensureGeoLibs();
+            const p = proj4("EPSG:3857", "EPSG:4326");
+            fc.features.forEach(f => { f.geometry = reprojectGeom(f.geometry, p); });
+            srcNote += " · 已从 EPSG:3857 重投影";
+          } else throw new Error("GeoJSON 坐标为投影坐标系（非 3857），请提供 WGS84（EPSG:4326）数据。");
+        }
+      } else throw new Error("不支持的文件类型：请选择 .geojson/.json、.zip（SHP 打包）、.shp+.prj+.dbf 或 .tif/.tiff 影像。");
+    }
+  }
+  if (!fc.features.length) throw new Error("文件中未包含有效要素。");
+  return { fc, srcNote, fmt, baseName };
+}
+
 async function handleFiles(files) {
   const info = $("#fileInfo");
   info.className = "";
   try {
     const arr = Array.from(files);
-    const zip = arr.find(f => /\.zip$/i.test(f.name));
-    let fc = null, srcNote = "";
     if (arr.length === 1 && /\.(tif|tiff)$/i.test(arr[0].name)) {
       // GeoTIFF / COG：只读头部标签（几 KB），不加载像素——几百 MB 的影像也能秒级取范围
       const r = await extentFromGeoTIFF(arr[0]);
-      state.uploadFC = null;
+      state.uploadFC = null; state.uploadMeta = null;
       state.extent = deriveExtent(r.W, r.S, r.E, r.N);
       if (!state.extent) throw new Error("影像范围无效。");
       syncInputsFromExtent();
@@ -2278,62 +2373,11 @@ async function handleFiles(files) {
       toast("已从影像头信息取得范围（未读取像素）");
       return;
     }
-    if (zip) {
-      await ensureShp();
-      const data = await zip.arrayBuffer();
-      const res = await shp(data);
-      const feats = Array.isArray(res) ? res.flatMap(x => x.features || []) : (res.features || []);
-      fc = { type: "FeatureCollection", features: feats };
-      srcNote = zip.name + "（ZIP 含 SHP）";
-    } else {
-      const shpF = arr.find(f => /\.shp$/i.test(f.name));
-      if (shpF) {
-        await ensureShp();
-        const prjF = arr.find(f => /\.prj$/i.test(f.name));
-        const dbfF = arr.find(f => /\.dbf$/i.test(f.name));
-        const prj = prjF ? await prjF.text() : null;
-        const geoms = shp.parseShp(await shpF.arrayBuffer(), prj);
-        const props = dbfF ? shp.parseDbf(await dbfF.arrayBuffer()) : null;
-        fc = { type: "FeatureCollection", features: geoms.map((g, i) => ({ type: "Feature", geometry: g, properties: (props && props[i]) || {} })) };
-        srcNote = arr.map(f => f.name).join(", ") + (prj ? "（含 PRJ）" : "（无 PRJ）");
-        // 投影坐标系 → 转 WGS84
-        if (prj && /PROJCS/i.test(prj)) {
-          await ensureGeoLibs();
-          const p = proj4(prj, "EPSG:4326");
-          fc.features.forEach(f => { f.geometry = reprojectGeom(f.geometry, p); });
-          srcNote += " · 已重投影至 WGS84";
-        }
-        if (!prj) {
-          // 无 PRJ：检测坐标量级
-          let degLike = true;
-          fc.features.slice(0, 50).forEach(f => walkCoords(f.geometry, c => { if (Math.abs(c[0]) > 181 || Math.abs(c[1]) > 91) degLike = false; }));
-          if (!degLike) throw new Error("SHP 坐标为投影坐标系但缺少 .prj 文件，无法确定基准。请连同 .prj 一起上传。");
-        }
-      } else {
-        const gj = arr.find(f => /\.(geo)?json$/i.test(f.name));
-        if (gj) {
-          const j = JSON.parse(await gj.text());
-          fc = j.type === "FeatureCollection" ? j : { type: "FeatureCollection", features: j.type === "Feature" ? [j] : [{ type: "Feature", geometry: j, properties: {} }] };
-          srcNote = gj.name;
-          let degLike = true;
-          fc.features.slice(0, 200).forEach(f => f.geometry && walkCoords(f.geometry, c => { if (Math.abs(c[0]) > 181 || Math.abs(c[1]) > 91) degLike = false; }));
-          if (!degLike) {
-            // 尝试 crs 成员（EPSG:3857 等常见）
-            const crsName = (j.crs && j.crs.properties && j.crs.properties.name) || "";
-            if (/3857|900913/i.test(crsName)) {
-              await ensureGeoLibs();
-              const p = proj4("EPSG:3857", "EPSG:4326");
-              fc.features.forEach(f => { f.geometry = reprojectGeom(f.geometry, p); });
-              srcNote += " · 已从 EPSG:3857 重投影";
-            } else throw new Error("GeoJSON 坐标为投影坐标系（非 3857），请提供 WGS84（EPSG:4326）数据。");
-          }
-        } else throw new Error("不支持的文件类型：请选择 .geojson/.json、.zip（SHP 打包）、.shp+.prj+.dbf 或 .tif/.tiff 影像。");
-      }
-    }
-    if (!fc.features.length) throw new Error("文件中未包含有效要素。");
+    const { fc, srcNote, fmt, baseName } = await loadVectorFiles(arr);
     const bb = bboxOfFC(fc);
     if (!bb) throw new Error("无法计算数据范围。");
     state.uploadFC = fc;
+    state.uploadMeta = { fmt, baseName, srcName: srcNote };   // 「应用投影」直接用这份
     state.extent = bb;
     syncInputsFromExtent();
     info.textContent = `✔ ${srcNote} · ${fc.features.length} 个要素 · 范围 ${extentLabel(bb)}`;
@@ -2591,7 +2635,7 @@ function renderResults() {
 
   let html = "";
 
-  html += `<div class="step-head"><div class="step-num">3</div><div class="step-title">推荐投影</div><span class="qmark" tabindex="0" data-tip="推荐规则取自 <b>Snyder《Map Projections: A Working Manual》</b>的投影选择指南（Projection Wizard v2.1，Šavrič &amp; Jenny 实现，projectionwizard.org，CC BY；本页为离线重实现）。<br>全部在本地计算，范围数据不会上传网络。">?</span></div>`;
+  html += `<div class="step-head"><div class="step-num">3</div><div class="step-title">推荐投影</div><span class="qmark" tabindex="0" data-tip="推荐规则取自 <b>Snyder《Map Projections: A Working Manual》</b>的投影选择指南（Projection Wizard v2.1，Šavrič &amp; Jenny 实现，projectionwizard.org，CC BY；本页为离线重实现）。<br>全部在本地计算，范围数据不会上传网络。">?</span><button class="head-act" id="btnApply" title="把当前选中的投影应用到数据上，在本机生成一份新文件（不改动原文件）">应用投影</button></div>`;
   recs.forEach((r, i) => {
     html += `
     <div class="proj-card ${i === state.selIdx ? "sel" : ""}" data-idx="${i}">
@@ -2635,7 +2679,9 @@ function renderResults() {
     state.selIdx = +card.dataset.idx;
     $$(".proj-card").forEach(c => c.classList.toggle("sel", c === card));
     renderPreview(state.recs[state.selIdx]);
+    const b = $("#btnApply"); if (b) b.title = "把「" + state.recs[state.selIdx].nameZh + "」应用到数据上，在本机生成一份新文件（不改动原文件）";
   });
+  $("#btnApply").onclick = e => { e.stopPropagation(); onApplyClick(e.currentTarget); };
   // 三种文本格式：单选标签页（默认 WKT2；PROJ/WKT1 各留一个 tab 按需取）
   $$(".fmt-tab").forEach(tab => tab.onclick = e => {
     e.stopPropagation();
@@ -2677,6 +2723,328 @@ function downloadText(filename, text) {
   } catch (err) {
     toast("导出失败，请用「复制」");
   }
+}
+
+/* =====================================================================
+ * 应用投影：把选中的推荐投影直接应用到数据，在本地生成一份新文件
+ * 输出 Shapefile（.shp/.shx/.dbf/.prj/.cpg）并打包成一个 zip——shapefile
+ * 自带 .prj，拖进 QGIS / ArcGIS 坐标系就是对的，小白不必再懂 WKT。
+ * 全程在浏览器里完成：不联网、不改动原文件，只是另存一份新的。
+ * ===================================================================== */
+const _CRC_T = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = _CRC_T[(c ^ u8[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+
+/* 极简 zip（只存储不压缩）：shapefile 是多文件格式，打包成一个文件才好另存 */
+function makeZip(files) {
+  const enc = new TextEncoder(), now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const parts = [], central = []; let off = 0;
+  for (const f of files) {
+    const nm = enc.encode(f.name), d = f.data, crc = crc32(d);
+    const lh = new DataView(new ArrayBuffer(30));
+    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
+    lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true); lh.setUint32(14, crc, true);
+    lh.setUint32(18, d.length, true); lh.setUint32(22, d.length, true); lh.setUint16(26, nm.length, true);
+    const ch = new DataView(new ArrayBuffer(46));
+    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+    ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true);
+    ch.setUint32(20, d.length, true); ch.setUint32(24, d.length, true); ch.setUint16(28, nm.length, true);
+    ch.setUint32(42, off, true);
+    parts.push(new Uint8Array(lh.buffer), nm, d);
+    central.push(new Uint8Array(ch.buffer), nm);
+    off += 30 + nm.length + d.length;
+  }
+  let cdSize = 0; central.forEach(u => cdSize += u.length);
+  const eo = new DataView(new ArrayBuffer(22));
+  eo.setUint32(0, 0x06054b50, true); eo.setUint16(8, files.length, true); eo.setUint16(10, files.length, true);
+  eo.setUint32(12, cdSize, true); eo.setUint32(16, off, true);
+  return new Blob([...parts, ...central, new Uint8Array(eo.buffer)], { type: "application/zip" });
+}
+
+/* ---------- Shapefile 写出 ---------- */
+const SHP_TYPE = { Point: 1, MultiPoint: 8, LineString: 3, MultiLineString: 3, Polygon: 5, MultiPolygon: 5 };
+const SHP_KIND = { 1: "point", 3: "line", 5: "polygon", 8: "multipoint" };
+function ringArea(r) { let a = 0; for (let i = 0; i < r.length - 1; i++) a += r[i][0] * r[i + 1][1] - r[i + 1][0] * r[i][1]; return a / 2; }
+function pointInRing(p, r) {                       // 射线法：判断环是否落在另一个环里（用来区分外环与洞）
+  let inside = false;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const a = r[i], b = r[j];
+    if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+  }
+  return inside;
+}
+/* 一个 shapefile 只能放一种几何类型：按类型分组，并把几何规整成「部件」结构 */
+function groupForShp(fc) {
+  const groups = new Map(); let skipped = 0;
+  const get = t => { if (!groups.has(t)) groups.set(t, { type: t, recs: [] }); return groups.get(t); };
+  for (const f of fc.features) {
+    const g = f.geometry, props = f.properties || {};
+    const t = g && SHP_TYPE[g.type];
+    if (!t || !Array.isArray(g.coordinates)) { skipped++; continue; }
+    if (t === 1 || t === 8) {
+      const pts = (t === 1 ? [g.coordinates] : g.coordinates).filter(p => p && p.length >= 2).map(p => [p[0], p[1]]);
+      if (!pts.length) { skipped++; continue; }
+      get(t).recs.push({ pts, props });
+      continue;
+    }
+    let parts;
+    if (g.type === "Polygon" || g.type === "MultiPolygon") {
+      const polys = g.type === "Polygon" ? [g.coordinates] : g.coordinates;
+      const rings = [];
+      polys.forEach(p => p.forEach(r => rings.push(r)));
+      parts = rings.filter(r => Array.isArray(r) && r.length >= 3).map((r, idx) => {
+        let q = r.map(c => [c[0], c[1]]);
+        if (q[0][0] !== q[q.length - 1][0] || q[0][1] !== q[q.length - 1][1]) q.push(q[0]);   // 环必须闭合
+        const isHole = rings.some((o, j) => j !== idx && o.length >= 4 && pointInRing(q[0], o));
+        if ((ringArea(q) < 0) !== !isHole) q.reverse();          // shapefile 规范：外环顺时针、洞逆时针
+        return q;
+      });
+    } else {
+      parts = (g.type === "LineString" ? [g.coordinates] : g.coordinates)
+        .filter(p => Array.isArray(p) && p.length >= 2).map(p => p.map(c => [c[0], c[1]]));
+    }
+    parts = parts.filter(p => p.length >= 2);
+    if (!parts.length) { skipped++; continue; }
+    get(t).recs.push({ parts, props });
+  }
+  return { groups: Array.from(groups.values()), skipped };
+}
+function shpRecord(rec, type) {
+  const parts = rec.parts || [], pts = rec.pts || parts.flat();
+  const nPts = pts.length, nParts = parts.length;
+  if (!nPts) return null;
+  const len = type === 1 ? 20 : 36 + (type === 8 ? 4 : 8 + 4 * nParts) + 16 * nPts;
+  const dv = new DataView(new ArrayBuffer(len)); let o = 0;
+  dv.setInt32(o, type, true); o += 4;
+  if (type !== 1) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of pts) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+    dv.setFloat64(o, x0, true); dv.setFloat64(o + 8, y0, true); dv.setFloat64(o + 16, x1, true); dv.setFloat64(o + 24, y1, true); o += 32;
+  }
+  if (type === 8) { dv.setInt32(o, nPts, true); o += 4; }
+  if (type === 3 || type === 5) {
+    dv.setInt32(o, nParts, true); dv.setInt32(o + 4, nPts, true); o += 8;
+    let k = 0; for (const p of parts) { dv.setInt32(o, k, true); o += 4; k += p.length; }
+  }
+  for (const p of pts) { dv.setFloat64(o, p[0], true); dv.setFloat64(o + 8, p[1], true); o += 16; }
+  return new Uint8Array(dv.buffer);
+}
+function writeShpLayer(group) {
+  const recs = group.recs.map(r => shpRecord(r, group.type)).filter(Boolean);
+  const n = recs.length; if (!n) return null;
+  const contentLen = recs.reduce((a, r) => a + 8 + r.length, 0);
+  const shp = new Uint8Array(100 + contentLen), dv = new DataView(shp.buffer);
+  dv.setInt32(0, 9994, false); dv.setInt32(24, shp.length / 2, false);
+  dv.setInt32(28, 1000, true); dv.setInt32(32, group.type, true);
+  // 文件头的整体范围（取各记录范围的外包）
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const r of recs) {
+    const rv = new DataView(r.buffer, r.byteOffset, r.byteLength);
+    const a = rv.getFloat64(group.type === 1 ? 4 : 4, true), b = rv.getFloat64(group.type === 1 ? 12 : 12, true);
+    const c = rv.getFloat64(group.type === 1 ? 4 : 20, true), d = rv.getFloat64(group.type === 1 ? 12 : 28, true);
+    x0 = Math.min(x0, a); y0 = Math.min(y0, b); x1 = Math.max(x1, c); y1 = Math.max(y1, d);
+  }
+  dv.setFloat64(36, x0, true); dv.setFloat64(44, y0, true); dv.setFloat64(52, x1, true); dv.setFloat64(60, y1, true);
+  const shx = new Uint8Array(100 + 8 * n), sdv = new DataView(shx.buffer);
+  shx.set(shp.subarray(0, 100)); sdv.setInt32(24, shx.length / 2, false);
+  let off = 100;
+  recs.forEach((r, i) => {
+    dv.setInt32(off, i + 1, false); dv.setInt32(off + 4, r.length / 2, false); shp.set(r, off + 8);
+    sdv.setInt32(100 + i * 8, off / 2, false); sdv.setInt32(104 + i * 8, r.length / 2, false);
+    off += 8 + r.length;
+  });
+  return { shp, shx };
+}
+
+/* ---------- dBASE III（.dbf）写出：UTF-8 + .cpg，中文字段值不乱码 ---------- */
+function dbfFieldName(raw, used) {
+  const ascii = String(raw).toUpperCase().replace(/[^A-Z0-9_]/g, "_").replace(/^_+/, "").slice(0, 10);
+  const base = /[A-Z0-9]/.test(ascii) ? ascii : "COL" + (used.size + 1);   // 纯中文名没法进 dbf，退成 COL1/COL2…（对照表写进说明.txt）
+  let name = base, k = 1;
+  while (used.has(name)) { const s = String(++k); name = base.slice(0, 10 - s.length) + s; }
+  used.add(name); return name;
+}
+function utf8Fit(str, maxBytes) {                   // 按字节截断，且不切断多字节字符
+  const b = new TextEncoder().encode(str); if (b.length <= maxBytes) return b;
+  let s = new TextDecoder().decode(b.subarray(0, maxBytes));
+  if (s.endsWith("\uFFFD")) s = s.slice(0, -1);
+  return new TextEncoder().encode(s);
+}
+function writeDbf(props) {
+  const enc = new TextEncoder(), keys = [], seen = new Set();
+  for (const p of props) if (p && typeof p === "object") for (const k of Object.keys(p)) if (!seen.has(k)) { seen.add(k); keys.push(k); }
+  const used = new Set(), renames = [];
+  const fields = keys.map(k => {
+    const name = dbfFieldName(k, used); if (name !== k) renames.push([name, k]);
+    let num = true, isBool = true, any = false, wInt = 0, dec = 0, wStr = 0;
+    for (const p of props) {
+      const v = p ? p[k] : undefined;
+      if (v === null || v === undefined || v === "") continue;
+      any = true;
+      if (typeof v === "boolean") { num = false; continue; }
+      isBool = false;
+      if (typeof v === "number" && isFinite(v) && String(v).indexOf("e") < 0) {
+        const neg = v < 0 ? 1 : 0, parts = String(v).split("."), b = parts[1] || "";
+        wInt = Math.max(wInt, parts[0].length + neg + (b ? 1 + b.length : 0)); dec = Math.max(dec, b.length);
+      } else { num = false; wStr = Math.max(wStr, enc.encode(typeof v === "object" ? JSON.stringify(v) : String(v)).length); }
+    }
+    if (any && isBool) return { name, src: k, type: "L", len: 1, dec: 0 };
+    if (any && num) { const d = Math.min(dec, 15); return { name, src: k, type: "N", len: Math.min(254, Math.max(wInt, d + 2)), dec: d }; }
+    return { name, src: k, type: "C", len: Math.max(1, Math.min(254, wStr)), dec: 0 };
+  });
+  let total = fields.reduce((a, f) => a + f.len, 0);                 // 单条记录别超 dBASE 上限
+  for (let guard = 0; total > 3900 && guard < 60; guard++) {
+    const big = fields.filter(f => f.type === "C").sort((a, b) => b.len - a.len)[0]; if (!big || big.len <= 20) break;
+    const cut = Math.min(big.len - 20, Math.ceil((total - 3900) / 2)); big.len -= cut; total -= cut;
+  }
+  const headerSize = 32 + fields.length * 32 + 1, recSize = 1 + total, now = new Date();
+  const head = new Uint8Array(headerSize), hv = new DataView(head.buffer);
+  head[0] = 0x03; head[1] = now.getFullYear() - 1900; head[2] = now.getMonth() + 1; head[3] = now.getDate();
+  hv.setUint32(4, props.length, true); hv.setUint16(8, headerSize, true); hv.setUint16(10, recSize, true); head[29] = 0x39;
+  fields.forEach((f, i) => {
+    const o = 32 + i * 32; head.set(enc.encode(f.name).subarray(0, 11), o);
+    head[o + 11] = f.type.charCodeAt(0); head[o + 16] = f.len; head[o + 17] = f.dec;
+  });
+  head[headerSize - 1] = 0x0D;
+  const body = new Uint8Array(props.length * recSize + 1); body.fill(0x20); body[body.length - 1] = 0x1A;
+  props.forEach((p, i) => {
+    let o = i * recSize + 1;
+    for (const f of fields) {
+      const v = p ? p[f.src] : undefined;
+      let bytes = null;
+      if (v !== null && v !== undefined && v !== "") {
+        if (f.type === "L") bytes = enc.encode(v ? "T" : "F");
+        else if (f.type === "N") {
+          let s = typeof v === "number" ? v.toFixed(f.dec) : String(v);
+          if (s.length > f.len) s = Number(v).toExponential(Math.max(0, f.len - 6));
+          bytes = enc.encode(s.length > f.len ? s.slice(0, f.len) : s.padStart(f.len, " "));
+        } else bytes = utf8Fit(typeof v === "object" ? JSON.stringify(v) : String(v), f.len);
+      }
+      if (bytes && bytes.length) { body.set(bytes.subarray(0, f.len), o); }
+      o += f.len;
+    }
+  });
+  const out = new Uint8Array(head.length + body.length); out.set(head); out.set(body, head.length);
+  return { dbf: out, renames };
+}
+
+/* ---------- 主流程 ---------- */
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob), a = document.createElement("a");
+  a.href = url; a.download = name; a.style.display = "none";
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+const cleanCoords = a => Array.isArray(a[0]) ? a.map(cleanCoords).filter(x => x && x.length) : a;
+
+/* rec：推荐对象；fc：WGS84 要素；返回生成结果摘要（同时已把文件另存到本机） */
+async function runApply(rec, fc, meta) {
+  await ensureGeoLibs();
+  const { fwd } = makeForward(rec);
+  if (!fwd) throw new Error("投影计算库未就绪，暂时无法转换。");
+  let bad = 0;
+  const tf = c => { const r = fwd(c[0], c[1]); if (!r) { bad++; return null; } return r; };
+  const walk = a => Array.isArray(a[0]) ? a.map(walk) : tf(a);
+  const out = { type: "FeatureCollection", features: [] };
+  for (const f of fc.features) {
+    const g = f.geometry; if (!g || !Array.isArray(g.coordinates)) continue;
+    let cs = walk(g.coordinates);
+    if (!Array.isArray(cs)) continue;               // 点要素算不出来
+    if (g.type !== "Point") cs = cleanCoords(cs);     // 算不出的点剔除；空环、空多边形随之消失
+    if (cs.length === 0) continue;
+    out.features.push({ type: "Feature", properties: f.properties || {}, geometry: { type: g.type, coordinates: cs } });
+  }
+  const { groups, skipped } = groupForShp(out);
+  if (!groups.length) throw new Error("没有能转换的要素：数据可能不在该投影的适用范围内。");
+  if (bad && !out.features.length) throw new Error("坐标无法换算到该投影（数据可能超出投影适用范围）。");
+
+  const enc = new TextEncoder();
+  const base = String((meta && meta.baseName) || "data").replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) || "data";
+  const tag = WKT_PROJ_NAME[rec.projId] || rec.projId;
+  const files = [], layerNames = []; let count = 0, allRenames = [];
+  groups.forEach(g => {
+    const w = writeShpLayer(g); if (!w) return;
+    const d = writeDbf(g.recs.map(r => r.props));
+    const nm = groups.length > 1 ? base + "_" + SHP_KIND[g.type] + "_" + tag : base + "_" + tag;
+    layerNames.push(nm); count += g.recs.length;
+    d.renames.forEach(r => { if (!allRenames.some(x => x[0] === r[0] && x[1] === r[1])) allRenames.push(r); });   // 多图层去重
+    files.push({ name: nm + ".shp", data: w.shp }, { name: nm + ".shx", data: w.shx }, { name: nm + ".dbf", data: d.dbf },
+               { name: nm + ".prj", data: enc.encode(rec.wkt) }, { name: nm + ".cpg", data: enc.encode("UTF-8") });
+  });
+  if (!files.length) throw new Error("没有能转换的要素。");
+
+  const y = new Date(), pad = n => String(n).padStart(2, "0");
+  const readme =
+    "地图投影选择向导 · 已应用投影\n" + "=".repeat(36) + "\n" +
+    "投影名称：" + rec.nameZh + (rec.nameEn && rec.nameEn !== rec.nameZh ? "（" + rec.nameEn + "）" : "") + "\n" +
+    "图形文件：" + layerNames.map(n => n + ".shp").join("、") + "\n" +
+    "要素数量：" + count + (skipped ? "（另有 " + skipped + " 个无法转换的要素已跳过）" : "") + "\n" +
+    "生成时间：" + y.getFullYear() + "-" + pad(y.getMonth() + 1) + "-" + pad(y.getDate()) + " " + pad(y.getHours()) + ":" + pad(y.getMinutes()) + "\n\n" +
+    "这是新生成的一份副本：原文件没有被改动，全部计算都在你自己的电脑上完成。\n\n" +
+    "怎么用\n" + "-".repeat(36) + "\n" +
+    "1. 先解压。解压出来的几个文件要放在同一个文件夹里，不要单独移动某一个。\n" +
+    "2. 把 .shp 文件拖进 QGIS 或 ArcGIS，坐标系会自动识别（认的是同名的 .prj 文件）。\n" +
+    "3. 如果软件让你选坐标系，选「与 .prj 文件相同」即可。\n" +
+    (allRenames.length ? "\n属性字段名（格式限制为 10 个英文字符，以下字段被改名）：\n" + allRenames.map(r => "  " + r[0] + " ← " + r[1]).join("\n") + "\n" : "") +
+    "\n坐标系定义（需要手动填写时用）\n" + "-".repeat(36) + "\n" +
+    "PROJ：" + rec.projStr + "\n\nWKT2：\n" + rec.wkt2 + "\n";
+  files.push({ name: (groups.length > 1 ? base + "_" + tag : layerNames[0]) + "_说明.txt", data: enc.encode(readme) });
+
+  const fileName = (groups.length > 1 ? base + "_" + tag : layerNames[0]) + ".zip";
+  saveBlob(makeZip(files), fileName);
+  return { fileName, count, skipped, layerNames };
+}
+
+/* ---------- 入口与弹窗 ---------- */
+let applyRec = null;
+function onApplyClick(btn) {
+  const rec = state.recs && state.recs[state.selIdx];
+  if (!rec) { toast("请先确定范围"); return; }
+  if (state.uploadFC && state.uploadMeta) {
+    btn.classList.add("busy");
+    runApply(rec, state.uploadFC, state.uploadMeta)
+      .then(r => toast("已按「" + rec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）" + (r.skipped ? "，跳过 " + r.skipped + " 个" : ""), 5200))
+      .catch(e => toast("✘ " + (e && e.message || e), 5200))
+      .finally(() => btn.classList.remove("busy"));
+  } else {
+    openApplyModal(rec);
+  }
+}
+function openApplyModal(rec) {
+  applyRec = rec;
+  $("#applyProj").textContent = "「" + rec.nameZh + "」";
+  $("#applyMsg").textContent = ""; $("#applyInput").value = "";
+  $("#applyModal").hidden = false;
+}
+function closeApplyModal() { $("#applyModal").hidden = true; }
+async function applyPickedFiles(files) {
+  const arr = Array.from(files || []); if (!arr.length || !applyRec) return;
+  const msg = $("#applyMsg");
+  msg.textContent = "正在读取并转换…"; msg.className = "m-run";
+  try {
+    const { fc, baseName } = await loadVectorFiles(arr);
+    const r = await runApply(applyRec, fc, { baseName });
+    closeApplyModal();
+    toast("已按「" + applyRec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）", 5200);
+  } catch (e) {
+    msg.className = "m-err"; msg.textContent = "✘ " + (e && e.message || e);
+  }
+}
+function bindApplyUI() {
+  $("#applyPick").onclick = () => $("#applyInput").click();
+  $("#applyInput").onchange = e => { applyPickedFiles(e.target.files); e.target.value = ""; };
+  $("#applyCancel").onclick = closeApplyModal;
+  $("#applyModal").onclick = e => { if (e.target === $("#applyModal")) closeApplyModal(); };
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#applyModal").hidden) closeApplyModal(); });
+  const dz = $("#applyDrop");
+  ["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add("over"); }));
+  ["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove("over"); }));
+  dz.addEventListener("drop", e => applyPickedFiles(e.dataTransfer.files));
 }
 
 function copyText(t) {
@@ -2791,7 +3159,7 @@ function bindUI() {
   btnBBox.onclick = () => setBBoxOpen(bboxWrap.hidden);
   // 清除上传数据（原「预设」里的清除，现在只保留真正需要的这一件事）
   $("#btnClearData").onclick = () => {
-    state.uploadFC = null;
+    state.uploadFC = null; state.uploadMeta = null;
     if (uplLayer && map) { map.removeLayer(uplLayer); uplLayer = null; }
     $("#fileInfo").textContent = ""; $("#fileInfo").className = "";
     $("#btnClearData").hidden = true;
@@ -2808,6 +3176,7 @@ function bindUI() {
   // 上传
   $("#btnUpload").onclick = () => $("#fileInput").click();
   $("#fileInput").onchange = e => { if (e.target.files.length) handleFiles(e.target.files); e.target.value = ""; };
+  bindApplyUI();
   // 窗口尺寸变化 → 重绘预览
   let rt;
   window.addEventListener("resize", () => {
