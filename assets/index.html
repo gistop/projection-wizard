@@ -992,14 +992,14 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 <div id="applyModal" class="modal-mask" hidden>
   <div class="modal" role="dialog" aria-labelledby="applyTitle">
     <h3 id="applyTitle">应用投影到数据</h3>
-    <p>目前只确定了范围，还没有可转换的数据。选一份数据，按 <b id="applyProj"></b> 转换后在本机生成一份新文件，原文件不会被改动。</p>
+    <p><span id="applyLead">目前只确定了范围，还没有可转换的数据。选一份数据，按</span> <b id="applyProj"></b> <span id="applyTail">转换后在本机生成一份新文件，原文件不会被改动。</span></p>
     <div class="m-row">
       <button id="applyRaster" class="primary">选择影像（.tif）</button>
       <span class="m-hint">影像由本机 GDAL 转换，页面不读取像素</span>
     </div>
     <div class="m-or"><span>或矢量数据</span></div>
     <div class="m-drop" id="applyDrop">
-      <div>把数据文件拖到这里，或</div>
+      <div id="applyDropText">把数据文件拖到这里，或</div>
       <button id="applyPick" class="primary">选择文件</button>
       <div class="m-hint">支持 GeoJSON（.geojson / .json）、SHP（.zip，或 .shp + .prj + .dbf 一起选）</div>
     </div>
@@ -2370,7 +2370,11 @@ async function handleFiles(files) {
     if (arr.length === 1 && /\.(tif|tiff)$/i.test(arr[0].name)) {
       // GeoTIFF / COG：只读头部标签（几 KB），不加载像素——几百 MB 的影像也能秒级取范围
       const r = await extentFromGeoTIFF(arr[0]);
-      state.uploadFC = null; state.uploadMeta = null;
+      state.uploadFC = null;
+      // 记住这份影像：点「应用投影」时优先直接用它，不必再选一次
+      state.uploadMeta = { fmt: "raster", baseName: (arr[0].name || "image").replace(/\.[^.]+$/, ""),
+                           srcName: arr[0].name, file: arr[0],
+                           path: arr[0].path || arr[0].__filePath || "" };
       state.extent = deriveExtent(r.W, r.S, r.E, r.N);
       if (!state.extent) throw new Error("影像范围无效。");
       syncInputsFromExtent();
@@ -3043,7 +3047,7 @@ async function findRasterService(timeoutMs) {
 }
 
 /* 取本地文件路径：优先 File System Access API（能拿到完整路径） */
-async function pickRasterPath() {
+async function pickRasterPath(suggestFile) {
   if (typeof window.showOpenFilePicker !== "function") {
     throw new Error("当前浏览器不支持读取本地路径（需要 Chrome / Edge 的新版本）。可改用「文件定范围」旁的矢量数据，或用 QGIS 转换影像。");
   }
@@ -3051,6 +3055,8 @@ async function pickRasterPath() {
   try {
     [handle] = await window.showOpenFilePicker({
       multiple: false,
+      id: "projwiz-raster",
+      startIn: "documents",
       types: [{ description: "影像文件", accept: { "image/tiff": [".tif", ".tiff"], "application/octet-stream": [".img", ".vrt", ".jp2"] } }]
     });
   } catch (e) {
@@ -3091,17 +3097,28 @@ async function reprojectRaster(base, path, rec, onProgress) {
 }
 
 /* 弹窗里的「转换影像」按钮：接管 .tif 的选择与转换 */
-async function applyRasterFlow(rec) {
+/* known：用影像定的范围时传进来（含 file / path），能直接转就不用再选 */
+async function applyRasterFlow(rec, known) {
   const msg = $("#applyMsg");
-  let path;
-  try {
-    path = await pickRasterPath();
-    if (!path) return;
-  } catch (e) {
-    msg.className = "m-err"; msg.textContent = "✘ " + (e && e.message || e);
-    return;
+  let path = (known && known.path) || "";
+  if (!path) {
+    try {
+      path = await pickRasterPath(known && known.file);
+      if (!path) return;
+    } catch (e) {
+      // 影像已经在页面里了，只是浏览器不给路径 → 明确告诉他怎么继续
+      const hint = known && known.file
+        ? "<br>这张影像已在页面里，但浏览器没有给出它的磁盘路径。请点下方「选择影像」重新选中它（只选一次，之后会记住路径）。"
+        : "";
+      if (msg) { msg.className = "m-err"; msg.innerHTML = "✘ " + esc(e && e.message || e) + hint; }
+      else toast("✘ " + (e && e.message || e), 5200);
+      if (!known) return;
+      openApplyModal(rec);
+      return;
+    }
   }
-  msg.className = "m-run"; msg.textContent = "正在连接本机转换服务…";
+  if (msg) { msg.className = "m-run"; msg.textContent = "正在连接本机转换服务…"; }
+  else toast("正在连接本机转换服务…", 4000);
   const svc = await findRasterService(1500);
   if (!svc) {
     msg.className = "m-err";
@@ -3110,8 +3127,9 @@ async function applyRasterFlow(rec) {
   }
   msg.className = "m-run"; msg.textContent = "开始转换…（大影像可能需要几十秒）";
   try {
+    if (msg) msg.textContent = "正在转换…（大影像可能需要几十秒）";
     const r = await reprojectRaster(svc.base, path, rec, (job, sec) => {
-      msg.textContent = "正在转换…已用 " + sec.toFixed(0) + " 秒（大影像请耐心等待）";
+      if (msg) msg.textContent = "正在转换…已用 " + sec.toFixed(0) + " 秒";
     });
     closeApplyModal();
     showRasterResult(r, svc.base, rec);
@@ -3143,6 +3161,11 @@ let applyRec = null;
 function onApplyClick(btn) {
   const rec = state.recs && state.recs[state.selIdx];
   if (!rec) { toast("请先确定范围"); return; }
+  // 影像定范围：优先直接转换那份影像
+  if (state.uploadMeta && state.uploadMeta.fmt === "raster") {
+    applyRasterFlow(rec, state.uploadMeta);
+    return;
+  }
   if (state.uploadFC && state.uploadMeta) {
     btn.classList.add("busy");
     runApply(rec, state.uploadFC, state.uploadMeta)
@@ -3155,8 +3178,24 @@ function onApplyClick(btn) {
 }
 function openApplyModal(rec) {
   applyRec = rec;
-  $("#applyProj").textContent = "「" + rec.nameZh + "」";
   $("#applyMsg").textContent = ""; $("#applyInput").value = "";
+  const fromRaster = state.uploadMeta && state.uploadMeta.fmt === "raster";
+  const dropText = $("#applyDropText");
+  const projName = "「" + rec.nameZh + "」";
+  // 只改文本，不重写结构：applProj 这个 <b> 必须一直留在 DOM 里，否则下一次取不到
+  $("#applyProj").textContent = projName;
+  if (fromRaster) {
+    $("#applyLead").textContent = "范围来自影像「" + (state.uploadMeta.srcName || "") +
+      "」。点下面的按钮把它再次选中，即可应用";
+    $("#applyTail").textContent = "（只选一次，之后会记住路径）。原文件不会被改动。";
+    if (dropText) dropText.textContent = "或把影像拖到这里";
+    $("#applyRaster").textContent = "重新选择这张影像（.tif）";
+  } else {
+    $("#applyLead").textContent = "目前只确定了范围，还没有可转换的数据。选一份数据，按";
+    $("#applyTail").textContent = "转换后在本机生成一份新文件，原文件不会被改动。";
+    if (dropText) dropText.textContent = "把数据文件拖到这里，或";
+    $("#applyRaster").textContent = "选择影像（.tif）";
+  }
   $("#applyModal").hidden = false;
 }
 function closeApplyModal() { $("#applyModal").hidden = true; }
@@ -3166,7 +3205,7 @@ async function applyPickedFiles(files) {
   // 影像走本机服务，矢量走浏览器本地转换
   if (arr.length === 1 && RASTER_EXT.test(arr[0].name)) {
     msg.className = "m-err";
-    msg.textContent = "✘ 影像需要通过右上的「选择影像（.tif）」按钮选，才能拿到路径交给本机转换服务。";
+    msg.textContent = "✘ 影像请用上方「选择影像（.tif）」按钮选择——拖放拿不到文件路径，交不了给本机转换服务。";
     return;
   }
   msg.textContent = "正在读取并转换…"; msg.className = "m-run";
