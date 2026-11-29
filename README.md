@@ -9,7 +9,8 @@
 
 ## 它能做什么
 
-- **两步出结果**：① 在地图上拖个矩形（或上传 GeoJSON/SHP）→ ② 选等积/等角/等距/折衷 → 得到推荐投影、参数与可复制的坐标串。
+- **两步出结果**：① 在地图上拖个矩形，或用 GeoJSON / SHP / **GeoTIFF 影像**定范围 → ② 选等积/等角/等距/折衷 → 得到推荐投影、参数与可复制的坐标串。
+- **影像定范围**：拖入 .tif/.tiff（GeoTIFF / COG）只读文件头标签，不解码像素——几百 MB 的影像也是秒级；自动识别 EPSG（WGS84 UTM 全区、CGCS2000 3°/6° 带、Web 墨卡托、经纬度）并反算成 WGS84 范围。
 - **三种输出格式**（标签页切换，默认 WKT2，也可一键导出 .prj）
   - `PROJ` —— 粘进 PROJ / GDAL / QGIS / pyproj 即用
   - `WKT1（Esri）` —— ArcMap、ArcGIS Pro 3.5 及更早、shapefile 的 .prj
@@ -21,6 +22,12 @@
 
 <p align="center">
   <img src="docs/screenshot-formats.png" alt="三种输出格式（PROJ / WKT1 / WKT2）与 .prj 导出" width="380">
+  <br>
+  <sub>拖入一张 GeoTIFF（上图为 Sentinel-2 单景），只读文件头即得范围，并自动换算到 WGS84</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-geotiff.png" alt="用 GeoTIFF 影像定范围：自动识别 EPSG:32650 并反算 WGS84" width="760">
 </p>
 
 ## 快速开始
@@ -34,7 +41,7 @@ python scripts/build_land_data.py     # 重新生成陆地轮廓内联数据
 # 页面源码就在 assets/index.html，改完直接另存为 dist/projection-wizard.html
 ```
 
-页面完全离线运行：Leaflet、proj4js、shpjs 与陆地轮廓数据全部内联在单个 HTML 里，断网也能选投影、出参数、导出 .prj（只有切到高德底图时才需要联网）。
+页面完全离线运行：Leaflet、proj4js、shpjs、geotiff.js 与陆地轮廓数据全部内联在单个 HTML 里，断网也能选投影、出参数、导出 .prj（只有切到高德底图时才需要联网）。
 
 ## 作为 WorkBuddy 技能安装
 
@@ -95,7 +102,7 @@ WKT 输出做过逐字段校验：31 个推荐组合与 PROJ 9（pyproj）的权
 
 A two-step, fully offline map-projection picker that outputs **PROJ strings, WKT1 (Esri) and WKT2 (ISO 19162)** — plus one-click **.prj** download for ArcGIS.
 
-1. Draw an extent on the map (or upload GeoJSON/SHP).
+1. Draw an extent on the map, or let a GeoJSON / SHP / **GeoTIFF** file define it (header-only read, no pixel decoding).
 2. Pick a distortion property (equal-area / conformal / equidistant / compromise).
 3. Copy the CRS definition or download a `.prj`.
 

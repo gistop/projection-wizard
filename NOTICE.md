@@ -23,7 +23,8 @@
 |---|---|---|---|
 | Leaflet | 1.9.4 | BSD-2-Clause | 地图渲染（内联进单文件） |
 | proj4js | 2.11 | MIT | 投影正算与预览 |
-| shpjs | 3.x | MIT | SHP/ZIP 解析（懒加载） |
+| shpjs | 4.0.4 | MIT | SHP/ZIP 解析（内联） |
+| geotiff.js | 2.1.3 | MIT | 读取 GeoTIFF/COG 文件头标签（内联，不解码像素） |
 | Natural Earth land-110m | — | Public Domain | 经纬网参考模式的陆地轮廓（base36 内联编码） |
 
 以上均以源码内联方式打包进 `dist/projection-wizard.html`，原始许可证见各自仓库。

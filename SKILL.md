@@ -2,7 +2,7 @@
 name: map-projection-wizard
 display_name: 地图投影向导
 display_name_en: Map Projection Wizard
-description: 地图投影向导。生成一个本地单文件网页，用户通过 2 步操作（① 框定范围：上传 GeoJSON/SHP 或在地图上拖拽矩形；② 选择变形性质：等积/等角/等距/折衷）获得推荐投影的名称与参数，并输出 PROJ 字符串、WKT1（Esri）、WKT2（ISO 19162），两个 WKT 均可一键导出 ArcGIS 可用的 .prj。内置国标投影条款卡片与经纬网离线底图。触发词：选投影、投影选择、投影推荐、projection wizard、确定投影参数、投影 PROJ、投影 WKT、WKT2、.prj、EPSG 坐标系设计。
+description: 地图投影向导。生成一个本地单文件网页，用户通过 2 步操作（① 框定范围：用 GeoJSON/SHP/GeoTIFF 影像定范围，或在地图上拖拽矩形；② 选择变形性质：等积/等角/等距/折衷）获得推荐投影的名称与参数，并输出 PROJ 字符串、WKT1（Esri）、WKT2（ISO 19162），两个 WKT 均可一键导出 ArcGIS 可用的 .prj。内置国标投影条款卡片与经纬网离线底图。触发词：选投影、投影选择、投影推荐、从影像取范围、projection wizard、确定投影参数、投影 PROJ、投影 WKT、WKT2、.prj、EPSG 坐标系设计。
 description_zh: 两步选对地图投影：拖框定范围、选变形性质，直接给出推荐投影与参数，输出 PROJ / WKT1 / WKT2 并可一键下载 .prj；单文件纯离线，附国标投影条款卡片。
 description_en: Pick the right map projection in two steps. Delivers the projection name and parameters, PROJ / WKT1 (Esri) / WKT2 (ISO 19162) strings and one-click .prj export — fully offline, in a single HTML file.
 version: 1.0.0
@@ -36,7 +36,8 @@ agent_created: true
 1. 将 `assets/index.html` 复制到用户指定位置（未指定时复制到当前工作目录，命名为 `projection-wizard.html`）
 2. 调用 `present_files` 打开该文件（本地 HTML 直接在预览面板中打开即可运行，全部计算在浏览器本地完成，无需服务器）
 3. 告知用户使用方式：
-   - **步骤 1（确定范围）**：上传 GeoJSON（.geojson/.json）、SHP（.zip 打包或 .shp+.prj+.dbf 松散文件）自动取包围框；或在地图上点击"⬚ 地图框选"后拖拽矩形
+   - **步骤 1（确定范围）**：点"◱ 文件定范围"选文件自动取包围框——支持 GeoJSON（.geojson/.json）、SHP（.zip 打包或 .shp+.prj+.dbf 松散文件）、GeoTIFF/COG（.tif/.tiff，只读文件头标签，不加载像素，几百 MB 影像也是秒级）；或在地图上点"⬚ 地图框选"后拖拽矩形
+   - **按钮为什么叫"文件定范围"**：不用"上传"（会联想传到云端）、不用"打开文件"（会被理解成打开图层查看）。它和「地图框选」是并列的两条定范围路径。格式支持只靠系统文件选择器的类型过滤提示，页面上不再加小字说明（用户要求保持简洁）
    - **经纬度输入是渐进披露的**：默认收起，只有需要精确数值时才点"▸ 手动输入经纬度"展开（东界数值小于西界即视为跨 180° 经线）。不要再把它默认摊开——面向 GIS 新手时它是纯噪声
    - **矩形画完还能改**：① 在框**内部按住拖动**＝整体平移（宽高不变，贴到 ±180/±90 会停住）；② 拖四角的小方块句柄＝调整大小（对角不动，最小边 0.02° 防塌陷）；③ 鼠标在框上会变成 move 光标。高德底图下句柄与框位置都走 GCJ-02 纠偏。跨 180° 的范围会被拆成两块显示，此时不提供句柄、也不支持整体拖动
    - **步骤 2（选择变形性质）**：一行 4 个紧凑选项（等积/等角/等距/折衷）+ 当前选项的一句话说明；不适用的选项自动变灰禁用（如世界图禁用等角、区域图禁用折衷）。细化说明收在标题后的圆形问号里（悬停/点击/键盘聚焦都能弹出）
@@ -61,7 +62,8 @@ agent_created: true
 
 ## 技术细节
 
-- 单文件实现：**Leaflet 1.9.4（渲染）**、proj4js 2.11（投影计算/预览）、shpjs（SHP 解析，按需懒加载）
+- 单文件实现：**Leaflet 1.9.4（渲染）**、proj4js 2.11（投影计算/预览）、shpjs（SHP 解析，按需懒加载）、**geotiff.js 2.1.3（内联，只读 TIFF 头）**
+- **GeoTIFF 取范围实现（改动前先读）**：`extentFromGeoTIFF()` 只用 `GeoTIFF.fromArrayBuffer()` → `getImage()` 读 IFD 标签，取 `getBoundingBox()` + `getGeoKeys()`，**绝不调 `readRasters()`**（那会读像素，几百 MB 文件就卡死）。取到的是投影坐标下的 bbox，再用 proj4js 反算 WGS84——注意 bbox 在斜轴投影里不是经纬度矩形，所以取**四角 + 四条边中点共 8 点**的经纬度极值。proj4js 的 dist 版**不带 EPSG 定义表**，页面里用 `GT_EPSG_PROJ` 自带映射（WGS84 UTM 326xx/327xx 全带、Web 墨卡托 3857、CGCS2000 3°带 4513~4534 与 6°带 4535~4554、4490/4326/4269）；表里没有的 326xx/327xx 还能按带号规律回推。报错文案**不抛库的英文原文**——损坏/空文件统一说"读取不到文件头"，无地理标签的普通 TIFF 单独提示"没有地理坐标信息"
 - **为什么是 Leaflet 而不是 MapLibre（踩过的坑）**：宿主（WorkBuddy 预览面板 / webview）在部分机器上是软件渲染、**没有 WebGL**，`new maplibregl.Map()` 会直接抛 `Failed to initialize WebGL`，整块地图空白，且异常会中断后面的 `bindUI()/renderResults()`，页面变成半死状态。Leaflet 用 `<img>` 拼瓦片、SVG 画矢量，不需要 WebGL，在同样宿主里正常显示（这也是 `basemap-viewer` 底图测试台能在面板里出图的原因）。**不要再换回 MapLibre**，除非确认宿主都开了 WebGL
 - **抗 CSP 设计（改动前先读）**：① leaflet.css 已整段内联进 `<style id="leafletCss">`（宿主 `style-src` 回落 `default-src`，只认 `'unsafe-inline'`，外链 CSS 必被拦）；② Natural Earth land-110m 陆地轮廓改为 base36 内联字符串（`window.LAND_ENC`，首点 4+4 字符绝对坐标、其后 3+3 字符增量、精度 0.02°、126 环 / 31KB），由 `decodeLand()` 在本地解码成 GeoJSON，不再 fetch world-atlas，也顺带支持完全离线；③ **瓦片由 Leaflet 以 `<img>` 加载**，走 `img-src`（允许 `https:`）而不是 `connect-src`，所以宿主禁止 fetch 也能出底图。改动这三处时务必保持「不新增外部 fetch / 不新增外链 CSS」
 - **整体拖动实现**：`extLayer` 设 `interactive:true`（否则收不到鼠标事件），在 `map.getContainer()` 上注册**捕获阶段** `mousedown`：目标若是 `path.leaflet-interactive` 就 `L.DomEvent.stop()` 掉并 `map.dragging.disable()`。必须用捕获阶段——Leaflet 的地图拖拽是容器冒泡阶段的监听，冒泡阶段拦不及时（地图会先开始平移）。移动端跟踪挂在 `document` 上而不是 path 上，因为 `refreshExtentLayer()` 每帧会重建 path
