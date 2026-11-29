@@ -11,6 +11,8 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+scripts/_venv/
+scripts/_service.json
 
 # 本地测试与临时产物
 _t*.js

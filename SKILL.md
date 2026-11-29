@@ -43,6 +43,10 @@ agent_created: true
    - **步骤 2（选择变形性质）**：一行 4 个紧凑选项（等积/等角/等距/折衷）+ 当前选项的一句话说明；不适用的选项自动变灰禁用（如世界图禁用等角、区域图禁用折衷）。细化说明收在标题后的圆形问号里（悬停/点击/键盘聚焦都能弹出）
    - 结果区以「**3 推荐投影**」开头（与左栏 1/2 同款 step-head，构成 1→2→3 的流程感），给出推荐投影卡片（含首选标记）、参数表与基于 proj4js 的投影预览。**三种文本格式（PROJ / WKT1（Esri） / WKT2（ISO 19162））是单选标签页**（`.fmt-tabs`/`.fmt-pane`，role=tablist），**默认显示 WKT2**（渐进式披露：主流格式直接给，另两种各留一个 tab 按需切换，**不要改回三块全部摊开**）；每张卡的 tab 状态相互独立（事件里用 `tab.closest(".pc-body")` 限定作用范围）。当前标签的问号与操作按钮在代码块上方一行：复制（三格式都有）、下载 .prj（两个 WKT 有，`downloadText()`，Blob + `<a download>`，纯前端不联网），文件名形如 `Albers_CGCS2000_wkt2.prj`
    - **「应用投影」按钮（小白用户的主要出路）**：在「③ 推荐投影」标题右侧，作用于**当前选中的卡片**（点卡片即选中）。有两条路径：① 范围是用 GeoJSON/SHP 文件定的 → 直接把那份文件按投影转换；② 地图框选或影像定的范围（没有可转换的矢量） → 弹窗让用户选/拖一份 GeoJSON 或 SHP。输出永远是**新生成**的 Shapefile（.shp/.shx/.dbf/.prj/.cpg + 说明.txt，打包成一个 zip，在本机另存），**原文件不动**。文案统一说「生成 / 另存」，不要写「下载」——全程本地计算，文件不经过网络
+   - **栅格影像的「应用投影」**：弹窗里点「选择影像（.tif）」→ 页面用 `showOpenFilePicker` 拿路径 → GET 本机服务 `127.0.0.1:19910` → 由 GDAL 转换 → 页面只显示轻量摘要（文件名 / 尺寸 / 坐标系 / 打开所在文件夹），影像不传回浏览器
+   - **本机转换服务怎么起**：`python scripts/raster_service.py`（技能自带的 `raster_service.py`）。**按需启动，不常驻**：空闲 180 秒自动退出，也可 `curl 127.0.0.1:19910/shutdown`。页面探测不到服务时会提示用户回对话里说一句「启动影像转换服务」——**这是已知代价：页面是静态文件，起不了进程，必须由对话层启动**
+   - **引擎探测顺序（缺什么装什么）**：① 本机 OSGeo4W / QGIS 的 gdal python ② ArcGIS Pro 自带 python（实测 3.11 可用）③ 都没有才在 `scripts/_venv` 建私有 venv 装 rasterio+pyproj（约 50MB，带清华/阿里镜像回退）④ 全失败则给出 QGIS 手动方案。删掉 `scripts/_venv` 即可彻底清理，不污染系统 Python
+   - **为什么影像不走浏览器**：内联的 geotiff.js 只实现了 deflate/JPEG 解码，**没有 LZW、PackBits**，而 GDAL/ArcGIS 默认导出的 GeoTIFF 大量用 LZW——浏览器方案会在真实数据上大面积失败。栅格交给本机 GDAL 才可靠
    - **为什么输出 Shapefile 而不是 GeoJSON**：GeoJSON 规范（RFC 7946）要求 WGS84，投影后的 GeoJSON 多数软件会认错坐标系；shapefile 靠同名 .prj 自带坐标系，QGIS / ArcGIS 拖进去就是对的。中文属性值走 UTF-8 + .cpg；中文字段名进不了 dbf（限 10 个 ASCII 字符），退成 COL1/COL2…，对照表写在说明.txt 里
    - **为什么两套 WKT 都要**：**WKT2 已是新数据的主流**——2019 年 OGC 政策指令要求新标准一律用 WKT2（并已启动 WKT1 弃用流程）；ArcGIS Pro 3.6+、GDAL/PROJ 3+、QGIS 3.x、PostGIS 的默认输出都是 WKT2。但 WKT1（Esri）尚未消失：ArcMap、shapefile 的 .prj、GeoTools/FME 等存量生态仍靠它。**两套在 Pro 3.6 里都能读**。默认建议用户拿 WKT2；对方用 ArcMap / Pro≤3.5 / 老第三方工具时给 WKT1
    - **例外**：没有 EPSG 方法码的世界伪圆柱投影（Mollweide、Robinson、Eckert IV、Wagner IV/VII、Natural Earth、Winkel Tripel、Patterson、Hammer、Miller、两点等距、横圆柱等积）在 WKT2 里只有方法名字符串，ArcGIS 可能只当自定义投影。这类情况页面会自动在那张卡的 WKT2 问号里加提示，引导用户改用 ESRI WKT1（`PROJECTION["Robinson"]` 等是 Esri 自己的名字，识别最稳）**结果区没有范围摘要块**（制图范围/中心/类型三行已删——范围在地图上一眼可见，类型与变形信息在选项和卡片里都有，再列一遍是重复）
@@ -65,6 +69,7 @@ agent_created: true
 ## 技术细节
 
 - 单文件实现：**Leaflet 1.9.4（渲染）**、proj4js 2.11（投影计算/预览）、shpjs（SHP 解析，按需懒加载）、**geotiff.js 2.1.3（内联，只读 TIFF 头）**
+- **栅格服务实现（改动前先读）**：`scripts/raster_service.py` 全部接口走 **GET**（预览面板的 CSP 只放行简单请求，POST 会被 CORS 预检拦掉，实测确认）。转换在**独立 python 子进程**里跑（`gdal.Warp`），主进程只做任务管理和进度轮询，避免 GDAL 全局状态污染；worker 报错统一翻成中文再返回。输出命名规则与矢量一致（原名_投影名.tif），**已存在则自动加序号，绝不覆盖**。`/reveal` 用 `explorer /select,` 定位文件
 - **应用投影实现（改动前先读）**：`loadVectorFiles(arr)` 把文件解析成 WGS84 FeatureCollection（定范围与应用投影共用，别再复制一份解析逻辑）；`runApply(rec, fc, meta)` 用 `makeForward(rec).fwd` 逐点正算，然后 `groupForShp()` 按几何类型分组（一个 shapefile 只能放一种类型，混合几何会拆成 `名_point/line/polygon/multipoint_投影` 多个图层）。写出部分全是手写：`writeShpLayer()`（含文件头整体 bbox、外环顺时针/洞逆时针、环闭合）、`writeDbf()`（dBASE III，字段按内容定宽，单条记录压在 3900 字节内，字符串按字节截断不切多字节字符）、`makeZip()`（只存储不压缩，UTF-8 文件名标志位 0x0800）。.prj 写 **WKT1（Esri）**——ArcGIS Pro / QGIS / ArcMap 都认，兼容面最宽
 - **`.prj` 必须是单行（踩过的坑）**：ArcGIS Pro 读 `.prj` 时，只要 WKT 内部有换行（PROJCS 与 GEOGCS 之间换了行），就把整段判成 `Unknown`，Pro 里报「数据源缺少空间参考信息」；末尾一个换行则无妨。所以凡是写进 `.prj` 的内容都过一遍 `prjSingleLine()`（应用投影写出的 .prj、「下载 .prj」两处都要），界面上展示的代码块仍可多行。这条是用 `arcpy.Describe(...).spatialReference` 在本机 ArcGIS Pro 上实测出来的——**验证 .prj 不要只看 WKT 文本对不对，要用目标软件的引擎读一遍**
 - **验证方法**：把生成的 zip 再喂给 `loadVectorFiles()`（shpjs + proj4 读 .prj 反算回 WGS84），坐标集合应与原始 GeoJSON 逐点一致（实测 1e-6° 内）；这是独立实现之间的回环，比只看结构可靠

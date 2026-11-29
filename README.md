@@ -15,7 +15,9 @@
   - `PROJ` —— 粘进 PROJ / GDAL / QGIS / pyproj 即用
   - `WKT1（Esri）` —— ArcMap、ArcGIS Pro 3.5 及更早、shapefile 的 .prj
   - `WKT2（ISO 19162）` —— ArcGIS Pro 3.6+ 默认格式，GDAL 3+ / QGIS 3.x / PostGIS 通用
-- **一键应用到数据**：不懂 WKT 也没关系——点「应用投影」，直接把 GeoJSON / SHP 按推荐投影转换，在本机生成一份新的 Shapefile（带 .prj，拖进 QGIS / ArcGIS 坐标系就是对的），原文件不改动。
+- **一键应用到数据**：不懂 WKT 也没关系——点「应用投影」，直接把数据按推荐投影转换，在本机生成一份新文件，原文件不改动。
+  - 矢量（GeoJSON / SHP）→ 生成 Shapefile（带 .prj，拖进 QGIS / ArcGIS 坐标系就是对的），浏览器内完成
+  - 影像（GeoTIFF）→ 交给本机 GDAL 转换（`scripts/raster_service.py`，按需启动、缺 GDAL 时自动建私有环境），生成新的 GeoTIFF
 - **参数表**：标准纬线、中央经线、原点纬度、比例因子逐项列出，不用自己去 PROJ 串里扒。
 - **投影预览**：按生成的 PROJ 串实时正算，画出经纬网、陆地轮廓与制图范围，一眼看出形变。
 - **合规底图**：内置经纬网参考模式（Natural Earth，完全离线）；可选接入高德矢量/卫星底图。

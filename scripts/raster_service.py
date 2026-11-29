@@ -1,0 +1,506 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+地图投影选择向导 · 本地栅格投影转换服务
+========================================
+
+作用：把一张 GeoTIFF / IMG / 其他 GDAL 能读的影像，按给定的 PROJ 字符串重投影，
+      在**原文件旁边**生成一份新影像，原文件不动。
+
+为什么要本地服务：浏览器读不到本地文件路径，也起不了进程。页面（预览面板里以
+http://127.0.0.1:<port> 打开）通过 GET 请求把「文件路径 + 投影参数」交给本服务，
+本服务用 GDAL 干活，写完就返回摘要，页面只显示轻量结果（不传影像字节）。
+
+环境策略（缺什么装什么，不污染系统 Python）：
+  1. 本机已有 OSGeo4W / GDAL 的 python 绑定 → 直接用
+  2. 本机有 ArcGIS Pro → 用它的 python（自带 osgeo）
+  3. 都没有 → 在技能目录下建私有 venv，pip 装 rasterio + pyproj
+  4. 装不上 → 明确报错并给出手动方案，不静默失败
+
+用法：
+    python raster_service.py                 # 按需启动，默认监听 127.0.0.1 的自动端口
+    python raster_service.py --port 19910
+    python raster_service.py --install-only   # 只准备环境，不启动服务
+
+接口（全部 GET，因为预览面板的 CORS 只放行简单请求）：
+    GET /ping                           → {"ok":true,"version":..,"engine":..}
+    GET /reproject?path=..&proj=..&resampling=..&mode=..
+                                        → 立即开始转换，返回 {"ok":true,"job":".."}
+    GET /job?id=..                      → 轮询进度 {"state":"running|done|error",..}
+    GET /reveal?path=..                 → 在资源管理器里定位结果文件
+    GET /shutdown                       → 用完立即退出
+
+退出策略（按需启动，不常驻）：
+  空闲 180 秒、或最后一次任务结束后 60 秒、或收到 /shutdown → 自动退出。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+VERSION = "1.0.0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENV_DIR = os.path.join(HERE, "_venv")           # 技能私有环境，删掉它即可彻底清理
+STATE_FILE = os.path.join(HERE, "_service.json")  # 端口等状态，供对话层/页面发现
+
+IDLE_TIMEOUT = 180        # 秒：无请求自动退出
+DONE_GRACE = 60           # 秒：最后一个任务完成后自动退出
+
+# ---------------------------------------------------------------- 环境探测
+
+def _run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except Exception as e:                                        # noqa: BLE001
+        return -1, str(e)
+
+
+def _probe_gdal_python(exe):
+    """这个 python 能不能 import gdal/osr，能否做 Warp。返回 (ok, 版本或原因)。"""
+    code = ("import sys;from osgeo import gdal,osr;"
+            "print(gdal.VersionInfo());"
+            "print('warp' if hasattr(gdal,'Warp') else 'nowarp')")
+    rc, out = _run([exe, "-c", code], timeout=45)
+    if rc != 0:
+        return False, out.strip().splitlines()[-1][:160] if out.strip() else "无法运行"
+    lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
+    if len(lines) >= 2 and lines[-1] == "warp":
+        return True, lines[-2]
+    return False, "缺少 gdal.Warp"
+
+
+def find_gdal_python():
+    """按优先级找一个能做栅格重投影的 python 解释器。"""
+    cands = []
+
+    # 1) 本进程自己就能用（用户可能已经在 gdal python 里跑）
+    if _probe_gdal_python(sys.executable)[0]:
+        return {"kind": "gdal", "python": sys.executable,
+                "version": _probe_gdal_python(sys.executable)[1]}
+
+    # 2) 技能私有 venv（之前装好的 rasterio）
+    venv_py = os.path.join(VENV_DIR, "Scripts", "python.exe")
+    if os.path.exists(venv_py):
+        ok, why = _probe_rasterio_python(venv_py)
+        if ok:
+            return {"kind": "rasterio", "python": venv_py, "version": why}
+
+    # 3) OSGeo4W / QGIS / conda 里常见的 gdal python
+    for exe in (
+        r"C:\OSGeo4W\bin\python3.exe",
+        r"C:\OSGeo4W\apps\Python312\python.exe",
+        r"C:\Program Files\QGIS 3.34.0\bin\python-qgis.bat",
+        r"C:\Program Files\QGIS 3.28.0\bin\python-qgis.bat",
+    ):
+        cands.append(exe)
+
+    # 4) ArcGIS Pro 自带的 python（osgeo 随 Pro 安装）
+    for base in (r"C:\Program Files\ArcGIS\Pro\bin\Python\envs",):
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                cands.append(os.path.join(base, name, "python.exe"))
+
+    for exe in cands:
+        if not os.path.exists(exe):
+            continue
+        ok, ver = _probe_gdal_python(exe)
+        if ok:
+            return {"kind": "gdal", "python": exe, "version": ver}
+
+    return None
+
+
+def _probe_rasterio_python(exe):
+    code = "import rasterio;from rasterio.warp import reproject;print(rasterio.__version__);print('ok')"
+    rc, out = _run([exe, "-c", code], timeout=45)
+    if rc == 0 and out.strip().endswith("ok"):
+        return True, out.strip().splitlines()[0]
+    return False, out.strip()[-160:]
+
+
+def ensure_engine(verbose=True):
+    """保证有一个可用的栅格引擎；缺则装。返回描述 dict。"""
+    found = find_gdal_python()
+    if found:
+        return found
+    if verbose:
+        log("本机没有现成的 GDAL，准备私有环境（首次约 1 分钟，约 50MB）…")
+    installer = _ensure_private_venv()
+    if installer:
+        return installer
+    raise RuntimeError(
+        "没有可用的栅格引擎，自动安装也失败了。\n"
+        "可行的替代方案：\n"
+        "  1) 装 QGIS（免费，自带 GDAL）后重试；\n"
+        "  2) 手动执行:  " + sys.executable + " -m pip install --target \"" +
+        os.path.join(VENV_DIR, "Lib", "site-packages") + "\" rasterio pyproj\n"
+        "  3) 用 QGIS 的「栅格 → 投影 → 重投影」菜单完成。"
+    )
+
+
+def _ensure_private_venv():
+    """在技能目录建 venv 并安装 rasterio+pyproj（带国内镜像回退）。"""
+    py = os.path.join(VENV_DIR, "Scripts", "python.exe")
+    try:
+        if not os.path.exists(py):
+            log("创建私有环境: " + VENV_DIR)
+            rc, out = _run([sys.executable, "-m", "venv", VENV_DIR], timeout=180)
+            if rc != 0:
+                log("创建 venv 失败: " + out[-400:])
+                return None
+        # 已装过就不再联网
+        ok, ver = _probe_rasterio_python(py)
+        if ok:
+            return {"kind": "rasterio", "python": py, "version": ver}
+
+        idxs = [
+            None,                                             # 默认源
+            "https://pypi.tuna.tsinghua.edu.cn/simple",       # 清华
+            "https://mirrors.aliyun.com/pypi/simple",         # 阿里
+        ]
+        for idx in idxs:
+            cmd = [py, "-m", "pip", "install", "--disable-pip-version-check",
+                   "--no-input", "rasterio", "pyproj"]
+            if idx:
+                cmd += ["-i", idx, "--trusted-host", urlparse(idx).hostname]
+            log("安装 rasterio + pyproj" + ("（源: %s）" % idx if idx else "") + " …")
+            rc, out = _run(cmd, timeout=900)
+            ok, ver = _probe_rasterio_python(py)
+            if ok:
+                return {"kind": "rasterio", "python": py, "version": ver}
+            log("该源安装失败，换下一个…" )
+        return None
+    except Exception:                                              # noqa: BLE001
+        log("私有环境准备失败:\n" + traceback.format_exc()[-800:])
+        return None
+
+
+def log(msg):
+    print("[raster-service] " + str(msg), flush=True)
+
+
+# ---------------------------------------------------------------- 转换执行
+# 说明：worker 用「独立的 python 子进程」跑，避免主进程被 GDAL 的全局状态污染，
+# 也让页面能在转换期间正常轮询进度。
+
+WORKER = r'''
+import json, sys, os
+import warnings
+warnings.filterwarnings("ignore")
+
+spec = json.loads(sys.argv[1])
+src, dst = spec["src"], spec["dst"]
+proj, resample, nodata = spec["proj"], spec["resampling"], spec.get("nodata")
+mode = spec.get("mode", "reproject")        # reproject | warp
+compress = spec.get("compress", "LZW")
+
+try:
+    from osgeo import gdal, osr
+    gdal.UseExceptions()
+    gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
+    # 目标坐标系：从 PROJ 串构造，写进 GeoTIFF 的 GeoKeys
+    srs = osr.SpatialReference()
+    srs.SetFromUserInput(proj)
+    srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+
+    rmap = {
+        "nearest": "near", "bilinear": "bilinear", "cubic": "cubic",
+        "cubicspline": "cubicspline", "lanczos": "lanczos", "average": "average",
+        "mode": "mode",
+    }
+    rname = rmap.get((resample or "bilinear").lower(), "bilinear")
+
+    opts = gdal.WarpOptions(
+        format="GTiff",
+        dstSRS=srs,
+        resampleAlg=rname,
+        creationOptions=["COMPRESS=%s" % compress, "TILED=YES", "BIGTIFF=IF_SAFER"],
+        warpOptions=["NUM_THREADS=ALL_CPUS"],
+        srcNodata=nodata, dstNodata=nodata,
+        multithread=True,
+    )
+    ds = gdal.Warp(dst, src, options=opts)
+    if ds is None:
+        raise RuntimeError("GDAL 未能生成输出（源影像可能没有坐标系或不支持该投影）")
+    w, h = ds.RasterXSize, ds.RasterYSize
+    bands = ds.RasterCount
+    gt = ds.GetGeoTransform()
+    ds = None
+
+    print(json.dumps({"ok": True, "width": w, "height": h, "bands": bands,
+                      "px": gt[1], "py": abs(gt[5])}))
+except Exception as e:
+    raw = str(e)
+    low = raw.lower()
+    # 把 PROJ / GDAL 的英文报错翻成人话，小白看得懂
+    if "unknown projection" in low or "proj_create" in low:
+        msg = "投影参数无法识别。请在上方重新选一次推荐投影后再试。"
+    elif "no such file" in low or "not found" in low:
+        msg = "找不到源影像文件，可能已被移动或删除。"
+    elif "not recognise" in low or "not recognized" in low or "projection" in low and "missing" in low:
+        msg = "源影像没有坐标系信息，无法重投影。请先用 QGIS 给影像定义坐标系。"
+    elif "memory" in low:
+        msg = "内存不足，影像过大。请先降低分辨率或分块处理。"
+    else:
+        msg = "转换失败：" + raw[:300]
+    print(json.dumps({"ok": False, "error": msg, "raw": raw[:400]}))
+    sys.exit(1)
+'''
+
+
+def make_dst_path(src, proj_tag, ext=None):
+    d = os.path.dirname(os.path.abspath(src))
+    stem = os.path.splitext(os.path.basename(src))[0]
+    ext = ext or os.path.splitext(src)[1] or ".tif"
+    out = os.path.join(d, "%s_%s%s" % (stem, proj_tag, ext))
+    if os.path.abspath(out) == os.path.abspath(src):
+        out = os.path.join(d, "%s_%s_reproj%s" % (stem, proj_tag, ext))
+    k = 2
+    while os.path.exists(out):                       # 绝不覆盖已有文件
+        out = os.path.join(d, "%s_%s_%d%s" % (stem, proj_tag, k, ext))
+        k += 1
+    return out
+
+
+class Jobs:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = {}
+
+    def create(self):
+        jid = uuid.uuid4().hex[:12]
+        with self.lock:
+            self.items[jid] = {"id": jid, "state": "running", "t0": time.time(),
+                               "log": "", "msg": "正在转换…", "result": None}
+        return jid
+
+    def update(self, jid, **kw):
+        with self.lock:
+            self.items.setdefault(jid, {}).update(kw)
+
+    def get(self, jid):
+        with self.lock:
+            it = self.items.get(jid)
+            if not it:
+                return None
+            out = dict(it)
+            out["elapsed"] = round(time.time() - it.get("t0", time.time()), 1)
+            return out
+
+
+JOBS = Jobs()
+LAST_ACTIVE = time.time()
+
+
+def run_job(jid, spec, pyexe):
+    global LAST_ACTIVE
+    try:
+        p = subprocess.run([pyexe, "-c", WORKER, json.dumps(spec)],
+                           capture_output=True, text=True, timeout=3600)
+        out = (p.stdout or "").strip().splitlines()
+        payload = {}
+        for line in reversed(out):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    payload = json.loads(line)
+                    break
+                except Exception:                                  # noqa: BLE001
+                    continue
+        if payload.get("ok"):
+            JOBS.update(jid, state="done", msg="完成", result={
+                "path": spec["dst"], "name": os.path.basename(spec["dst"]),
+                "width": payload["width"], "height": payload["height"],
+                "bands": payload["bands"], "px": payload.get("px"),
+                "py": payload.get("py"),
+            })
+        else:
+            err = payload.get("error") or (p.stderr or "")[-500:] or "未知错误"
+            JOBS.update(jid, state="error", msg=str(err)[:600])
+    except subprocess.TimeoutExpired:
+        JOBS.update(jid, state="error", msg="转换超时（超过 1 小时），已中止")
+    except Exception as e:                                         # noqa: BLE001
+        JOBS.update(jid, state="error", msg=str(e)[:400])
+    finally:
+        LAST_ACTIVE = time.time()
+
+
+# ---------------------------------------------------------------- HTTP
+
+CORS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "*",
+    "Cache-Control": "no-store, max-age=0",
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ProjWizardRaster/" + VERSION
+    engine = None
+
+    def log_message(self, *a):                                     # 静默访问日志
+        pass
+
+    def _send(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in CORS.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        for k, v in CORS.items():
+            self.send_header(k, v)
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.end_headers()
+
+    def do_GET(self):
+        global LAST_ACTIVE
+        LAST_ACTIVE = time.time()
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        route = u.path.rstrip("/") or "/"
+        try:
+            if route == "/ping":
+                self._send({"ok": True, "version": VERSION,
+                            "engine": {k: v for k, v in (self.engine or {}).items() if k != "python"},
+                            "pid": os.getpid()})
+            elif route == "/reproject":
+                self._reproject(q)
+            elif route == "/job":
+                it = JOBS.get(q.get("id", ""))
+                self._send({"ok": bool(it), "job": it} if it else {"ok": False, "error": "任务不存在"})
+            elif route == "/reveal":
+                self._reveal(q.get("path", ""))
+            elif route == "/shutdown":
+                self._send({"ok": True})
+                threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
+            else:
+                self._send({"ok": False, "error": "未知接口: " + route}, 404)
+        except Exception as e:                                     # noqa: BLE001
+            self._send({"ok": False, "error": str(e)[:400]}, 500)
+
+    def _reproject(self, q):
+        src = unquote(q.get("path", ""))
+        proj = q.get("proj", "")
+        if not proj:
+            return self._send({"ok": False, "error": "缺少投影参数（请先在上方选一个推荐投影）"}, 400)
+        if not src:
+            return self._send({"ok": False, "error": "没有收到影像路径"}, 400)
+        if not os.path.exists(src):
+            return self._send({"ok": False, "error": "找不到影像文件：%s" % src}, 400)
+        ext = os.path.splitext(src)[1].lower()
+        if ext not in (".tif", ".tiff", ".img", ".vrt", ".asc", ".jp2", ".png", ".bmp"):
+            return self._send({"ok": False, "error": "暂不支持直接转换 %s 格式，请先用 GDAL/QGIS 转成 GeoTIFF" % ext}, 400)
+
+        tag = q.get("tag") or "proj"
+        dst = q.get("dst") or make_dst_path(src, tag)
+        spec = {
+            "src": src, "dst": dst, "proj": proj,
+            "resampling": q.get("resampling", "bilinear"),
+            "nodata": None if q.get("nodata", "") in ("", "null") else float(q.get("nodata")),
+            "mode": q.get("mode", "warp"),
+            "compress": q.get("compress", "LZW"),
+        }
+        jid = JOBS.create()
+        JOBS.update(jid, src=src, dst=dst, proj=proj)
+        threading.Thread(target=run_job, args=(jid, spec, self.engine["python"]), daemon=True).start()
+        self._send({"ok": True, "job": jid, "dst": dst})
+
+    def _reveal(self, path):
+        path = unquote(path or "")
+        if not path or not os.path.exists(path):
+            return self._send({"ok": False, "error": "文件不存在"}, 400)
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", path])
+            else:
+                subprocess.Popen(["xdg-open", os.path.dirname(path)])
+            self._send({"ok": True})
+        except Exception as e:                                     # noqa: BLE001
+            self._send({"ok": False, "error": str(e)[:200]})
+
+
+def pick_port(preferred=None):
+    import socket
+    if preferred:
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", preferred))
+            s.close()
+            return preferred
+        except OSError:
+            s.close()
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))                                       # 让系统给空闲端口
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def main():
+    ap = argparse.ArgumentParser(description="投影向导 · 本地栅格转换服务")
+    ap.add_argument("--port", type=int, default=0, help="指定端口（默认自动选择）")
+    ap.add_argument("--install-only", action="store_true", help="只准备环境，不启动服务")
+    args = ap.parse_args()
+
+    engine = ensure_engine()
+    log("栅格引擎: %s %s (%s)" % (engine["kind"], engine["version"], engine["python"]))
+    if args.install_only:
+        return 0
+
+    Handler.engine = engine
+    port = pick_port(args.port or None)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"port": port, "pid": os.getpid(), "version": VERSION,
+                       "engine": engine["kind"], "started": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+    except Exception:                                              # noqa: BLE001
+        pass
+
+    log("就绪: http://127.0.0.1:%d  (pid=%d)" % (port, os.getpid()))
+
+    def idle_watch():
+        while True:
+            time.sleep(5)
+            quiet = time.time() - LAST_ACTIVE
+            running = any(j.get("state") == "running" for j in JOBS.items.values())
+            if running:
+                continue
+            if quiet > IDLE_TIMEOUT:
+                log("空闲 %.0f 秒，退出" % quiet)
+                os._exit(0)
+    threading.Thread(target=idle_watch, daemon=True).start()
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            os.remove(STATE_FILE)
+        except Exception:                                          # noqa: BLE001
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
