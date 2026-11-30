@@ -30,12 +30,20 @@ http://127.0.0.1:<port> 打开）通过 GET 请求把「文件路径 + 投影参
     GET /reveal?path=..                 → 在资源管理器里定位结果文件
     GET /shutdown                       → 用完立即退出
 
-退出策略（按需启动，不常驻）：
-  空闲 180 秒、或最后一次任务结束后 60 秒、或收到 /shutdown → 自动退出。
+页面托管（关键设计，学 jpg-copy-to-folder-py）：
+  GET / 直接返回向导页面（assets/index.html 的副本），服务与页面同生共死；
+  present_files 传 http://127.0.0.1:<port>/ 即可在预览面板里用。
+
+常驻策略（与按需启动的关键区别）：
+  **不要空闲自杀**。服务必须以后台长任务方式启动（run_in_background），脚本一直挂
+  前台运行、生命周期归工具层托管——脱离任务管理的进程会在会话结束时被清理，页面
+  随即全部 Failed to fetch（这是 jpg-copy-to-folder-py 实测验证过的结论）。
+  退出只有两种途径：对话层调 /shutdown，或用户手动停止该后台任务。
 """
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import os
 import subprocess
@@ -47,8 +55,17 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+def PAGE_PATH():
+    """技能自带的向导页面（assets/index.html）。"""
+    for c in (os.path.join(HERE, "..", "assets", "index.html"),      # 技能目录结构
+              os.path.join(HERE, "assets", "index.html")):
+        c = os.path.normpath(c)
+        if os.path.exists(c):
+            return c
+    return None
 VENV_DIR = os.path.join(HERE, "_venv")           # 技能私有环境，删掉它即可彻底清理
 STATE_FILE = os.path.join(HERE, "_service.json")  # 端口等状态，供对话层/页面发现
 
@@ -300,6 +317,29 @@ class Jobs:
 
 JOBS = Jobs()
 LAST_ACTIVE = time.time()
+UPLOADS = {}
+UPLOCK = threading.Lock()
+
+def _download_dir():
+    """用户下载目录（用于上传通道的输出落盘）。"""
+    import ctypes
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        # 0x0008 = CSIDL_MYPICTURES? 不对——DOWNLOADS 实际用 SHGetKnownFolderPath，
+        # 这里退一步：直接探测常见目录，命中即用
+        for c in (os.path.expanduser("~/Downloads"), os.path.expanduser("~/下载"),
+                  os.path.join(os.environ.get("USERPROFILE", ""), "Downloads"),
+                  os.path.join(os.environ.get("USERPROFILE", ""), "桌面"),
+                  os.path.expanduser("~/Desktop")):
+            if os.path.isdir(c):
+                return c
+    except Exception:                                              # noqa: BLE001
+        pass
+    return os.path.expanduser("~")
+    for c in (os.path.expanduser("~/Downloads"), os.path.expanduser("~/下载"),
+              os.path.join(os.environ.get("USERPROFILE", ""), "Downloads")):
+        if os.path.isdir(c): return c
+    return os.path.expanduser("~")
 
 
 def run_job(jid, spec, pyexe):
@@ -326,7 +366,8 @@ def run_job(jid, spec, pyexe):
             })
         else:
             err = payload.get("error") or (p.stderr or "")[-500:] or "未知错误"
-            JOBS.update(jid, state="error", msg=str(err)[:600])
+            raw = payload.get("raw") or ""
+            JOBS.update(jid, state="error", msg=str(err)[:600], raw=str(raw)[:400])
     except subprocess.TimeoutExpired:
         JOBS.update(jid, state="error", msg="转换超时（超过 1 小时），已中止")
     except Exception as e:                                         # noqa: BLE001
@@ -365,8 +406,53 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         for k, v in CORS.items():
             self.send_header(k, v)
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.end_headers()
+
+    def do_POST(self):
+        global LAST_ACTIVE
+        LAST_ACTIVE = time.time()
+        u = urlparse(self.path)
+        route = u.path.rstrip("/") or "/"
+        try:
+            if route == "/upload":
+                self._upload(u)
+            else:
+                self._send({"ok": False, "error": "未知接口: " + route}, 404)
+        except Exception as e:                                     # noqa: BLE001
+            self._send({"ok": False, "error": str(e)[:400]}, 500)
+
+    def _upload(self, u):
+        """页面把影像字节直接发上来（浏览器拿不到磁盘路径，只能传内容）。
+        服务把字节写到临时文件，记入 session，后续 /reproject 用 sid 引用。"""
+        q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        raw_name = q.get("name", "upload.tif")
+        # parse_qs 默认按 UTF-8 解；若调用方（curl 老控制台）发的是 GBK 字节，会现"·æ"乱码。
+        # 试试按 latin-1 取字节再按 GBK 解一次，解出来更像正常中文就采用。
+        try:
+            fixed = raw_name.encode("latin-1").decode("gbk")
+            if sum(1 for ch in fixed if '\u4e00' <= ch <= '\u9fff') > sum(1 for ch in raw_name if '\u4e00' <= ch <= '\u9fff'):
+                raw_name = fixed
+        except Exception:                                              # noqa: BLE001
+            pass
+        name = os.path.basename(unquote(raw_name).replace("\\", "/"))
+        if not re.match(r'^[^\\/:*?"<>|]{1,120}$', name):
+            name = "upload.tif"
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return self._send({"ok": False, "error": "请求体为空"}, 400)
+        if length > 2 * 1024 ** 3:
+            return self._send({"ok": False, "error": "文件超过 2GB，浏览器通道放不下；把文件路径告诉对话里的助手，由本地服务直接转换"}, 413)
+        data = self.rfile.read(length)
+        sid = uuid.uuid4().hex[:12]
+        updir = os.path.join(HERE, "_uploads")
+        os.makedirs(updir, exist_ok=True)
+        tmppath = os.path.join(updir, sid + "_" + name)
+        with open(tmppath, "wb") as f:
+            f.write(data)
+        with UPLOCK:
+            UPLOADS[sid] = {"path": tmppath, "name": name, "t": time.time()}
+        self._send({"ok": True, "sid": sid, "name": name, "bytes": len(data)})
 
     def do_GET(self):
         global LAST_ACTIVE
@@ -375,7 +461,20 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
         route = u.path.rstrip("/") or "/"
         try:
-            if route == "/ping":
+            if route == "/" or route == "/index.html":
+                page = PAGE_PATH()
+                if page and os.path.exists(page):
+                    body = open(page, "rb").read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    for k, v in CORS.items():
+                        self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self._send({"ok": True, "warning": "页面文件缺失，仅 API 可用", "page": None})
+            elif route == "/ping":
                 self._send({"ok": True, "version": VERSION,
                             "engine": {k: v for k, v in (self.engine or {}).items() if k != "python"},
                             "pid": os.getpid()})
@@ -397,8 +496,15 @@ class Handler(BaseHTTPRequestHandler):
     def _reproject(self, q):
         src = unquote(q.get("path", ""))
         proj = q.get("proj", "")
+        sid = q.get("sid", "")
         if not proj:
             return self._send({"ok": False, "error": "缺少投影参数（请先在上方选一个推荐投影）"}, 400)
+        if sid:
+            with UPLOCK:
+                up = UPLOADS.get(sid)
+            if not up:
+                return self._send({"ok": False, "error": "上传的影像已过期，请重新选择文件再试"}, 404)
+            src = up["path"]
         if not src:
             return self._send({"ok": False, "error": "没有收到影像路径"}, 400)
         if not os.path.exists(src):
@@ -408,7 +514,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"ok": False, "error": "暂不支持直接转换 %s 格式，请先用 GDAL/QGIS 转成 GeoTIFF" % ext}, 400)
 
         tag = q.get("tag") or "proj"
-        dst = q.get("dst") or make_dst_path(src, tag)
+        # sid 场景：src 在 _uploads 里，输出放用户下载目录（原文件在用户手里，旁边无处可写）
+        if sid:
+            outdir = q.get("outdir") or _download_dir()
+            os.makedirs(outdir, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(src))[0]
+            stem = re.sub("^" + sid + "_", "", stem)               # 去掉上传时拼的 sid 前缀
+            dst = os.path.join(outdir, stem + "_" + tag + ".tif")
+            k = 2
+            while os.path.exists(dst):
+                root, ext = os.path.splitext(dst)
+                dst = root + "_" + str(k) + ext
+                k += 1
+        else:
+            dst = q.get("dst") or make_dst_path(src, tag)
         spec = {
             "src": src, "dst": dst, "proj": proj,
             "resampling": q.get("resampling", "bilinear"),
@@ -478,18 +597,7 @@ def main():
 
     log("就绪: http://127.0.0.1:%d  (pid=%d)" % (port, os.getpid()))
 
-    def idle_watch():
-        while True:
-            time.sleep(5)
-            quiet = time.time() - LAST_ACTIVE
-            running = any(j.get("state") == "running" for j in JOBS.items.values())
-            if running:
-                continue
-            if quiet > IDLE_TIMEOUT:
-                log("空闲 %.0f 秒，退出" % quiet)
-                os._exit(0)
-    threading.Thread(target=idle_watch, daemon=True).start()
-
+    # 注意：不做空闲退出。常驻（见文件头说明）；退出只靠 /shutdown 或停掉后台任务。
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

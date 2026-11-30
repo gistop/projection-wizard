@@ -3020,8 +3020,8 @@ async function runApply(rec, fc, meta) {
 
 /* =====================================================================
  * 栅格影像的「应用投影」：走本机服务，由 GDAL 转换（浏览器不碰像素）
- * 页面读不到本地路径，所以用 showOpenFilePicker 拿句柄取路径，
- * 再用 GET 把「路径 + 投影参数」交给技能自带的 raster_service.py。
+ * 影像字节直接 POST 给技能自带的 raster_service.py 换取 sid，
+ * 之后用 sid 引用做转换——不需要磁盘路径（浏览器本来也不给）。
  * 页面只显示轻量结果（文件名 / 尺寸 / 坐标系 / 耗时），影像本身不传回。
  * ===================================================================== */
 const RASTER_EXT = /\.(tif|tiff|img|vrt|jp2|asc)$/i;
@@ -3046,35 +3046,25 @@ async function findRasterService(timeoutMs) {
   return null;
 }
 
-/* 取本地文件路径：优先 File System Access API（能拿到完整路径） */
-async function pickRasterPath(suggestFile) {
-  if (typeof window.showOpenFilePicker !== "function") {
-    throw new Error("当前浏览器不支持读取本地路径（需要 Chrome / Edge 的新版本）。可改用「文件定范围」旁的矢量数据，或用 QGIS 转换影像。");
-  }
-  let handle;
-  try {
-    [handle] = await window.showOpenFilePicker({
-      multiple: false,
-      id: "projwiz-raster",
-      startIn: "documents",
-      types: [{ description: "影像文件", accept: { "image/tiff": [".tif", ".tiff"], "application/octet-stream": [".img", ".vrt", ".jp2"] } }]
-    });
-  } catch (e) {
-    if (e && e.name === "AbortError") return null;            // 用户取消
-    throw e;
-  }
-  // 非 Electron 的浏览器出于隐私不暴露路径；能拿到就用，拿不到明确告知
-  const path = handle.__filePath || (handle.path) || "";
-  if (!path) {
-    throw new Error("浏览器没有提供文件路径，无法交给本机转换服务。请用 WorkBuddy 的预览面板打开本页，或改用 QGIS 转换影像。");
-  }
-  return path;
+/* 影像文件直接交给本机服务：把字节 POST 上去换一个 sid，
+ * 之后的 /reproject 用 sid 引用，全程不需要磁盘路径——浏览器本来也不给。
+ * （旧版用 showOpenFilePicker 拿路径，被预览面板的权限策略拦死，此路已废。） */
+async function uploadRaster(file) {
+  const q = new URLSearchParams({ name: file.name });
+  const res = await fetch(rasterBase + "/upload?" + q.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file
+  });
+  const j = await res.json();
+  if (!j.ok) throw new Error(j.error || "上传失败");
+  return j;
 }
 
-/* 调服务做转换，轮询进度 */
-async function reprojectRaster(base, path, rec, onProgress) {
+/* 调服务做转换（sid 引用上传的影像），轮询进度 */
+async function reprojectRasterBySid(base, sid, rec, onProgress) {
   const q = new URLSearchParams({
-    path,
+    sid,
     proj: rec.projStr,
     tag: WKT_PROJ_NAME[rec.projId] || rec.projId,
     resampling: "bilinear"
@@ -3097,44 +3087,47 @@ async function reprojectRaster(base, path, rec, onProgress) {
 }
 
 /* 弹窗里的「转换影像」按钮：接管 .tif 的选择与转换 */
-/* known：用影像定的范围时传进来（含 file / path），能直接转就不用再选 */
+/* known：用影像定的范围时传进来（含 file）——字节已在内存里，直接传服务转换。
+ * 没有 known（地图框选 / 矢量定的范围）时才在弹窗里选影像文件。 */
 async function applyRasterFlow(rec, known) {
   const msg = $("#applyMsg");
-  let path = (known && known.path) || "";
-  if (!path) {
-    try {
-      path = await pickRasterPath(known && known.file);
-      if (!path) return;
-    } catch (e) {
-      // 影像已经在页面里了，只是浏览器不给路径 → 明确告诉他怎么继续
-      const hint = known && known.file
-        ? "<br>这张影像已在页面里，但浏览器没有给出它的磁盘路径。请点下方「选择影像」重新选中它（只选一次，之后会记住路径）。"
-        : "";
-      if (msg) { msg.className = "m-err"; msg.innerHTML = "✘ " + esc(e && e.message || e) + hint; }
-      else toast("✘ " + (e && e.message || e), 5200);
-      if (!known) return;
-      openApplyModal(rec);
-      return;
-    }
-  }
-  if (msg) { msg.className = "m-run"; msg.textContent = "正在连接本机转换服务…"; }
-  else toast("正在连接本机转换服务…", 4000);
-  const svc = await findRasterService(1500);
+  const file = known && known.file;
+  const modalOpen = () => msg && !$("#applyModal").hidden;
+  const say = (cls, text, isHtml) => {
+    if (modalOpen()) { msg.className = cls; if (isHtml) msg.innerHTML = text; else msg.textContent = text; }
+    else if (cls === "m-err") toast("\u2718 " + String(text).replace(/<[^>]+>/g, ""), 5200);
+    else if (cls === "m-run") toast(String(text), 4000);
+  };
+  say("m-run", "正在连接本机转换服务…");
+  const svc = await findRasterService(2500);
   if (!svc) {
-    msg.className = "m-err";
-    msg.innerHTML = "✘ 本机转换服务没有启动。<br>在对话里说一句「启动影像转换服务」，启动后再点一次即可。";
+    say("m-err", "本机转换服务没有启动。在对话里说一句「启动影像转换服务」，启动后再点一次即可。", true);
     return;
   }
-  msg.className = "m-run"; msg.textContent = "开始转换…（大影像可能需要几十秒）";
   try {
-    if (msg) msg.textContent = "正在转换…（大影像可能需要几十秒）";
-    const r = await reprojectRaster(svc.base, path, rec, (job, sec) => {
-      if (msg) msg.textContent = "正在转换…已用 " + sec.toFixed(0) + " 秒";
+    let target = file;
+    if (!target) {
+      // 没有现成影像：让用户选一份（普通 input 即可，无需路径，不受沙箱限制）
+      target = await new Promise((resolve, reject) => {
+        const inp = document.createElement("input");
+        inp.type = "file"; inp.accept = ".tif,.tiff,.img,.vrt,.jp2";
+        inp.onchange = () => { const f = inp.files && inp.files[0]; f ? resolve(f) : reject(new Error("已取消")); };
+        inp.oncancel = () => reject(new Error("已取消"));
+        inp.click();
+      });
+    }
+    say("m-run", "正在上传影像（" + (target.size / 1048576).toFixed(1) + " MB）…");
+    const up = await uploadRaster(target);
+    say("m-run", "正在转换…（大影像可能需要几十秒）");
+    const r = await reprojectRasterBySid(svc.base, up.sid, rec, (job, sec) => {
+      say("m-run", "正在转换…已用 " + sec.toFixed(0) + " 秒");
     });
     closeApplyModal();
     showRasterResult(r, svc.base, rec);
   } catch (e) {
-    msg.className = "m-err"; msg.textContent = "✘ " + (e && e.message || e);
+    const m = (e && e.message) || String(e);
+    if (/已取消|取消/.test(m)) return;                       // 用户放弃，安静退出
+    say("m-err", esc(m), true);
   }
 }
 
@@ -3145,7 +3138,7 @@ function showRasterResult(r, base, rec) {
   info.className = "ok";
   info.innerHTML =
     '<span class="fi-name" title="' + esc(r.path) + '">✔ 已生成 ' + esc(r.name) + "</span>" +
-    '<span class="fi-meta">' + r.width + "×" + r.height + " 像素 · " + esc(rec.nameZh) + " · " + esc(rec.datum) + "</span>" +
+    '<span class="fi-meta">' + r.width + "×" + r.height + " 像素 · " + esc(rec.nameZh) + " · " + esc(state.datum) + "</span>" +
     '<span class="fi-acts"><button class="mini" id="btnReveal">打开所在文件夹</button></span>';
   const rb = $("#btnReveal");
   if (rb) rb.onclick = e => {
@@ -3186,10 +3179,10 @@ function openApplyModal(rec) {
   $("#applyProj").textContent = projName;
   if (fromRaster) {
     $("#applyLead").textContent = "范围来自影像「" + (state.uploadMeta.srcName || "") +
-      "」。点下面的按钮把它再次选中，即可应用";
-    $("#applyTail").textContent = "（只选一次，之后会记住路径）。原文件不会被改动。";
+      "」。点下面的按钮即可直接应用";
+    $("#applyTail").textContent = "（文件已在页面里，转换后在本机生成新文件）。原文件不会被改动。";
     if (dropText) dropText.textContent = "或把影像拖到这里";
-    $("#applyRaster").textContent = "重新选择这张影像（.tif）";
+    $("#applyRaster").textContent = "转换这张影像（.tif）";
   } else {
     $("#applyLead").textContent = "目前只确定了范围，还没有可转换的数据。选一份数据，按";
     $("#applyTail").textContent = "转换后在本机生成一份新文件，原文件不会被改动。";
