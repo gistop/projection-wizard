@@ -2706,7 +2706,8 @@ function renderResults() {
   });
   $$(".act-cp").forEach(btn => btn.onclick = e => {
     e.stopPropagation();                       // 别把点击冒泡成「切换预览卡片」
-    copyText(btn.closest(".fmt-pane").querySelector("code").dataset.copy);
+    // 复制与下载给的内容完全一致（都是单行）：粘进 Pro 对话框能认，另存为 .prj 也不会变 Unknown
+    copyText(prjSingleLine(btn.closest(".fmt-pane").querySelector("code").dataset.copy));
     const old = btn.textContent;
     btn.textContent = "已复制"; btn.classList.add("done");
     setTimeout(() => { btn.textContent = old; btn.classList.remove("done"); }, 1400);
@@ -2723,9 +2724,12 @@ function renderResults() {
 }
 
 /* ---- 导出 .prj：纯前端 Blob + <a download>，不产生网络请求（宿主 CSP 里 blob: 已放行） ---- */
-/* 写进 .prj 的 WKT 必须是单行：ArcGIS Pro 读 .prj 时遇到内部换行会把整段判成 Unknown
-   （用 arcpy.Describe 实测：多行 → Unknown，单行 → 正常识别）。界面上展示仍可多行。 */
-function prjSingleLine(t) { return String(t).replace(/\s*[\r\n]+\s*/g, " ").trim(); }
+/* 写进 .prj 的 WKT 必须是单行：ArcGIS Pro **读 .prj 文件**时遇到内部换行会把整段判成 Unknown。
+   实测边界（arcpy.Describe）：.prj 多行（带缩进/无缩进）→ Unknown；单行 → 正常；单行+末尾换行 → 正常。
+   而把多行 WKT 粘进 Pro 的对话框是认的——换行只在「存成 .prj 文件」时才致命。
+   这里**只把换行换成空格，不动两侧原有空白**：早先用 \s*[\r\n]+\s* 会把 PARAMETER["a",\n  1.0]
+   压成 PARAMETER["a",1.0]，虽多数情况靠逗号兜住，仍属隐患。 */
+function prjSingleLine(t) { return String(t).replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim(); }
 function downloadText(filename, text) {
   try {
     const blob = new Blob([text], { type: "application/octet-stream" });
