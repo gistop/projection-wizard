@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>地图投影选择向导 · Map Projection Wizard</title>
+<title>GIS投影向导 · Map Projection Wizard</title>
 <!-- Leaflet 1.9.4 / proj4js 2.11：整段内联，不依赖任何 CDN。
      宿主的 CSP 虽允许 https 脚本，但实测外链脚本在某些网络/缓存状态下会加载失败，
      一旦失败 L 或 proj4 就是 undefined，地图直接打不开。内联后可完全离线运行。 -->
@@ -1043,7 +1043,7 @@ https://github.com/nodeca/pako/blob/master/LICENSE
 
 <script>
 /* =====================================================================
- * 地图投影选择向导 —— 单文件实现
+ * GIS投影向导 —— 单文件实现
  * 规则来源：Projection Wizard v2.1 (projectionwizard.org) 选择逻辑
  * ===================================================================== */
 "use strict";
@@ -2997,7 +2997,7 @@ async function runApply(rec, fc, meta) {
 
   const y = new Date(), pad = n => String(n).padStart(2, "0");
   const readme =
-    "地图投影选择向导 · 已应用投影\n" + "=".repeat(36) + "\n" +
+    "GIS投影向导 · 已应用投影\n" + "=".repeat(36) + "\n" +
     "投影名称：" + rec.nameZh + (rec.nameEn && rec.nameEn !== rec.nameZh ? "（" + rec.nameEn + "）" : "") + "\n" +
     "图形文件：" + layerNames.map(n => n + ".shp").join("、") + "\n" +
     "要素数量：" + count + (skipped ? "（另有 " + skipped + " 个无法转换的要素已跳过）" : "") + "\n" +

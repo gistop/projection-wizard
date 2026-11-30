@@ -1,6 +1,6 @@
-# 地图投影选择向导 · Map Projection Wizard (CN)
+# GIS投影向导 · Map Projection Wizard (CN)
 
-> 两步选对地图投影：框个范围、点个变形性质，直接拿到 **PROJ / WKT1 / WKT2** 和可导入 ArcGIS 的 **.prj** 文件。
+> 框个范围、选个变形性质，直接拿到 **PROJ / WKT1 / WKT2** 和可导入 ArcGIS 的 **.prj** 文件。
 > 单文件、纯离线、零依赖，双击即用。
 
 一个面向 GIS 初学者与制图从业者的投影选型工具。推荐逻辑忠实复刻 [Projection Wizard](https://projectionwizard.org) v2.1（CC BY）的选择规则，并补齐了中文界面、国标知识与 WKT2 输出。
@@ -9,7 +9,7 @@
 
 ## 它能做什么
 
-- **两步出结果**：① 在地图上拖个矩形，或用 GeoJSON / SHP / **GeoTIFF 影像**定范围 → ② 选等积/等角/等距/折衷 → 得到推荐投影、参数与可复制的坐标串。
+- **范围与投影**：在地图上拖个矩形，或用 GeoJSON / SHP / **GeoTIFF 影像**定范围；选定等积/等角/等距/折衷后，得到推荐投影、参数与可复制的坐标串。
 - **影像定范围**：拖入 .tif/.tiff（GeoTIFF / COG）只读文件头标签，不解码像素——几百 MB 的影像也是秒级；自动识别 EPSG（WGS84 UTM 全区、CGCS2000 3°/6° 带、Web 墨卡托、经纬度）并反算成 WGS84 范围。
 - **三种输出格式**（标签页切换，默认 WKT2，也可一键导出 .prj）
   - `PROJ` —— 粘进 PROJ / GDAL / QGIS / pyproj 即用
