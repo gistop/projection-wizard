@@ -984,6 +984,12 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 #pkUse:disabled{opacity:.45;cursor:not-allowed}
 /* 浮层打开时锁住背景滚动，避免滚轮穿透 */
 body.pk-open{overflow:hidden}
+/* 输出目录条（选目录模式）：不显示文件行，所以给一行说明 + 当前目录是否可写 */
+.pk-note{padding:10px 14px;font-size:11.5px;line-height:1.7;color:var(--muted);flex:none}
+.pk-note b{color:var(--text);font-weight:600}
+.pk-note .pk-warn{color:var(--warn)}
+.pk-row.dir.ro{color:var(--muted);opacity:.5}
+.pk-row.dir.ro .pk-name::after{content:"　不可写";font-size:10px;color:var(--muted)}
 
 /* 窄面板（WorkBuddy 右栏）：单一滚动容器 + 地图吸顶，避免嵌套滚动把第 2 步挤出视野 */
 @media (max-width:1100px){
@@ -1008,8 +1014,9 @@ body.pk-open{overflow:hidden}
    <div class="pk-box">
     <div class="pk-bar">
       <button id="pkBack" class="pk-back" title="返回">←</button>
-      <div class="pk-title">选择数据文件</div>
+      <div class="pk-title" id="pkTitle">选择数据文件</div>
       <div class="pk-spacer"></div>
+      <button id="pkNew" class="mini" hidden>＋ 新建文件夹</button>
       <span class="pk-mode" id="pkMode">影像</span>
     </div>
     <div class="pk-nav">
@@ -1017,6 +1024,7 @@ body.pk-open{overflow:hidden}
       <input id="pkPath" class="pk-path" spellcheck="false" placeholder="输入或粘贴路径，回车跳转">
     </div>
     <div class="pk-crumbs" id="pkCrumbs"></div>
+    <div class="pk-note" id="pkNote" hidden></div>
     <div class="pk-list" id="pkList"></div>
     <div class="pk-foot">
       <div class="pk-sel" id="pkSel">未选择文件</div>
@@ -1103,7 +1111,8 @@ body.pk-open{overflow:hidden}
     <p><span id="applyLead">目前只确定了范围，还没有可转换的数据。选一份数据，按</span> <b id="applyProj"></b> <span id="applyTail">转换后在本机生成一份新文件，原文件不会被改动。</span></p>
     <div class="m-row">
       <button id="applyRaster" class="primary">选择影像（.tif）</button>
-      <span class="m-hint">影像由本机 GDAL 转换，页面不读取像素</span>
+      <button id="applyOutDir" class="mini">输出位置…</button>
+      <span class="m-hint" id="applyOutHint">影像由本机 GDAL 转换，页面不读取像素</span>
     </div>
     <div class="m-or"><span>或矢量数据</span></div>
     <div class="m-drop" id="applyDrop">
@@ -1197,7 +1206,8 @@ const state = {
   recs: [],                              // 当前推荐列表
   selIdx: 0,                             // 选中的推荐卡片
   base: "img",                           // none/img/vec（默认卫星，更直观）
-  drawing: false
+  drawing: false,
+  outDir: ""                             // 影像输出目录（用户选过一次就沿用）
 };
 
 /* ---------------- 范围计算 ---------------- */
@@ -3086,8 +3096,10 @@ function saveBlob(blob, name) {
 }
 const cleanCoords = a => Array.isArray(a[0]) ? a.map(cleanCoords).filter(x => x && x.length) : a;
 
-/* rec：推荐对象；fc：WGS84 要素；返回生成结果摘要（同时已把文件另存到本机） */
-async function runApply(rec, fc, meta) {
+/* rec：推荐对象；fc：WGS84 要素；返回生成结果摘要（同时已把文件另存到本机）
+ * outdir：用户选的输出目录。有目录且本机服务在 → POST /save 直接写进那个文件夹
+ * （浏览器下载只肯往「下载」目录放、还弹保存框）；否则退回浏览器下载。 */
+async function runApply(rec, fc, meta, outdir) {
   await ensureGeoLibs();
   const { fwd } = makeForward(rec);
   if (!fwd) throw new Error("投影计算库未就绪，暂时无法转换。");
@@ -3140,8 +3152,31 @@ async function runApply(rec, fc, meta) {
   files.push({ name: (groups.length > 1 ? base + "_" + tag : layerNames[0]) + "_说明.txt", data: enc.encode(readme) });
 
   const fileName = (groups.length > 1 ? base + "_" + tag : layerNames[0]) + ".zip";
-  saveBlob(makeZip(files), fileName);
-  return { fileName, count, skipped, layerNames };
+  const blob = makeZip(files);
+  // 有输出目录且服务在线：直接写到指定文件夹，不让浏览器弹下载框
+  if (outdir) {
+    const svc = await findRasterService(2000);
+    if (svc) {
+      try {
+        const res = await fetch(svc.base + "/save?" + new URLSearchParams({ dir: outdir, name: fileName }).toString(), {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: blob
+        });
+        const j = await res.json();
+        if (j.ok) {
+          return { fileName: j.name, path: j.path, count, skipped, layerNames, saved: true, base: svc.base };
+        }
+        throw new Error(j.error || "写入失败");
+      } catch (e) {
+        // 写不进指定目录时不能默默丢文件——退回下载，并把原因带上
+        saveBlob(blob, fileName);
+        return { fileName, count, skipped, layerNames, saved: false, warn: (e && e.message) || String(e) };
+      }
+    }
+  }
+  saveBlob(blob, fileName);
+  return { fileName, count, skipped, layerNames, saved: false };
 }
 
 
@@ -3189,13 +3224,14 @@ async function uploadRaster(file) {
 }
 
 /* 调服务做转换（sid 引用上传的影像），轮询进度 */
-async function reprojectRasterBySid(base, sid, rec, onProgress) {
+async function reprojectRasterBySid(base, sid, rec, onProgress, outdir) {
   const q = new URLSearchParams({
     sid,
     proj: rec.projStr,
     tag: WKT_PROJ_NAME[rec.projId] || rec.projId,
     resampling: "bilinear"
   });
+  if (outdir) q.set("outdir", outdir);
   const res = await fetch(base + "/reproject?" + q.toString(), { signal: AbortSignal.timeout(20000) });
   const j = await res.json();
   if (!j.ok) throw new Error(j.error || "转换请求被拒绝");
@@ -3211,6 +3247,37 @@ async function reprojectRasterBySid(base, sid, rec, onProgress) {
     if (job.state === "error") throw new Error(job.msg || "转换失败");
     if (Date.now() - t0 > 3600e3) throw new Error("转换超时");
   }
+}
+
+/* 矢量结果条：zip 已写进指定文件夹 / 走浏览器下载，两种都说清位置 */
+function showVectorResult(r, outdir) {
+  const info = $("#fileInfo");
+  info.className = r.warn ? "err" : "ok";
+  const where = r.saved ? "已生成 " + esc(r.name || r.fileName) : (r.warn ? "写入文件夹失败：" + esc(r.warn) + "　已改为浏览器下载 " : "已生成 ") + esc(r.fileName);
+  info.innerHTML =
+    '<span class="fi-name" title="' + esc(r.path || "") + '">' + (r.warn ? "✘ " : "✔ ") + where + "</span>" +
+    '<span class="fi-meta">' + r.count + " 个要素 · " + esc(state.datum) + (outdir && r.saved ? " · " + esc(outdir) : "") + "</span>" +
+    (r.saved && r.path ? '<span class="fi-acts"><button class="mini" id="btnReveal">打开所在文件夹</button></span>' : "");
+  const rb = $("#btnReveal");
+  if (rb) rb.onclick = e => {
+    e.stopPropagation();
+    fetch((r.base || pkState.svc) + "/reveal?path=" + encodeURIComponent(r.path)).catch(() => {});
+    toast("已在资源管理器中定位（若未弹出，请查看任务栏）");
+  };
+  toast(r.saved ? "已生成 " + r.fileName + "　→ " + outdir + "（原文件未改动）" : "已生成 " + r.fileName, 5600);
+}
+
+/* 矢量流程的统一入口：先定输出目录（选过一次就沿用），再转换 */
+async function applyVectorWithDir(rec, fc, meta) {
+  let outdir = state.outDir || "";
+  if (!outdir) {
+    const chosen = await askOutDir("");
+    if (chosen === null) return null;
+    outdir = chosen; state.outDir = chosen;
+  }
+  const r = await runApply(rec, fc, meta, outdir);
+  showVectorResult(r, outdir);
+  return r;
 }
 
 /* 弹窗里的「选择文件」（矢量）：与「文件定范围」共用同一个浮层。
@@ -3234,9 +3301,9 @@ async function applyVectorViaPicker() {
     }
     const { fc, baseName } = await loadVectorFiles(files);
     msg.textContent = "正在按「" + rec.nameZh + "」转换…";
-    const r = await runApply(rec, fc, { baseName });
+    const r = await applyVectorWithDir(rec, fc, { baseName });
+    if (!r) { msg.className = ""; msg.textContent = ""; return; }   // 取消选目录
     closeApplyModal();
-    toast("已按「" + rec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）", 5200);
   } catch (e) {
     msg.className = "m-err";
     msg.textContent = "✘ " + ((e && e.message) || String(e));
@@ -3244,24 +3311,40 @@ async function applyVectorViaPicker() {
 }
 
 /* 弹窗里的「选择影像」：先用页面内文件选择器拿路径 → 服务直接读磁盘（大影像不用上传）
+ * 选完文件再问一次输出目录（默认落在原影像所在文件夹）。
  * 选择器需要本机服务；服务不在时提示回对话启动。 */
 async function applyRasterViaPicker(rec) {
   const msg = $("#applyMsg");
   const picked = await openPicker("raster");
   if (!picked) return;
   const svc = pkState.svc || (await findRasterService(2500)).base;
+  const outdir = await askOutDir(dirOf(picked.path));
+  if (outdir === null) return;                 // 用户取消
   msg.className = "m-run";
   msg.textContent = "正在转换 " + picked.name + " …";
   try {
     const r = await reprojectRasterByPath(svc, picked.path, rec, (job, sec) => {
       msg.textContent = "正在转换…已用 " + sec.toFixed(0) + " 秒";
-    });
+    }, outdir);
     closeApplyModal();
     showRasterResult(r, svc, rec);
   } catch (e) {
     msg.className = "m-err";
     msg.textContent = "✘ " + ((e && e.message) || String(e));
   }
+}
+
+/* 输出目录询问：把「选好的影像文件夹」作为默认，用户可改。
+ * 返回目录路径；点取消返回 null。服务不在时返回 ""（让服务用默认下载目录）。 */
+function dirOf(p) {
+  const s = String(p || "").replace(/\\/g, "/");
+  const i = s.lastIndexOf("/");
+  return i > 0 ? s.slice(0, i) : "";
+}
+async function askOutDir(defaultDir) {
+  const picked = await openPicker("dir", defaultDir || "");
+  if (!picked) return null;
+  return picked.dir || "";
 }
 
 /* 弹窗里的「转换影像」按钮：接管 .tif 的选择与转换 */
@@ -3282,6 +3365,14 @@ async function applyRasterFlow(rec, known) {
     say("m-err", "本机转换服务没有启动。在对话里说一句「启动影像转换服务」，启动后再点一次即可。", true);
     return;
   }
+  // 输出位置：用户选过的就沿用（一次选择，后续转换不再打断）；没选过先问一次
+  let outdir = state.outDir || "";
+  if (!outdir) {
+    const known0 = (known && known.path) ? dirOf(known.path) : "";
+    const chosen = await askOutDir(known0);
+    if (chosen === null) return;                      // 取消
+    outdir = chosen; state.outDir = chosen;
+  }
   try {
     let target = file;
     if (!target) {
@@ -3299,7 +3390,7 @@ async function applyRasterFlow(rec, known) {
     say("m-run", "正在转换…（大影像可能需要几十秒）");
     const r = await reprojectRasterBySid(svc.base, up.sid, rec, (job, sec) => {
       say("m-run", "正在转换…已用 " + sec.toFixed(0) + " 秒");
-    });
+    }, outdir);
     closeApplyModal();
     showRasterResult(r, svc.base, rec);
   } catch (e) {
@@ -3324,7 +3415,7 @@ function showRasterResult(r, base, rec) {
     fetch(base + "/reveal?path=" + encodeURIComponent(r.path)).catch(() => {});
     toast("已在资源管理器中定位（若未弹出，请查看任务栏）");
   };
-  toast("影像已转换：" + r.name + "（原文件未改动）", 5200);
+  toast("影像已转换：" + r.name + "　→ " + dirOf(r.path) + "（原文件未改动）", 6000);
 }
 
 /* ---------- 入口与弹窗 ---------- */
@@ -3339,8 +3430,7 @@ function onApplyClick(btn) {
   }
   if (state.uploadFC && state.uploadMeta) {
     btn.classList.add("busy");
-    runApply(rec, state.uploadFC, state.uploadMeta)
-      .then(r => toast("已按「" + rec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）" + (r.skipped ? "，跳过 " + r.skipped + " 个" : ""), 5200))
+    applyVectorWithDir(rec, state.uploadFC, state.uploadMeta)
       .catch(e => toast("✘ " + (e && e.message || e), 5200))
       .finally(() => btn.classList.remove("busy"));
   } else {
@@ -3367,6 +3457,10 @@ function openApplyModal(rec) {
     if (dropText) dropText.textContent = "把数据文件拖到这里，或";
     $("#applyRaster").textContent = "选择影像（.tif）";
   }
+  const oh = $("#applyOutHint");
+  if (oh) oh.textContent = state.outDir
+    ? "输出到：" + state.outDir
+    : "转换前会让你选输出文件夹，原文件不动";
   $("#applyModal").hidden = false;
 }
 function closeApplyModal() { $("#applyModal").hidden = true; }
@@ -3382,9 +3476,9 @@ async function applyPickedFiles(files) {
   msg.textContent = "正在读取并转换…"; msg.className = "m-run";
   try {
     const { fc, baseName } = await loadVectorFiles(arr);
-    const r = await runApply(applyRec, fc, { baseName });
+    const r = await applyVectorWithDir(applyRec, fc, { baseName });
+    if (!r) { msg.className = ""; msg.textContent = ""; return; }
     closeApplyModal();
-    toast("已按「" + applyRec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）", 5200);
   } catch (e) {
     msg.className = "m-err"; msg.textContent = "✘ " + (e && e.message || e);
   }
@@ -3394,6 +3488,14 @@ function bindApplyUI() {
   $("#applyRaster").onclick = () => { if (applyRec) applyRasterViaPicker(applyRec); };
   $("#applyInput").onchange = e => { applyPickedFiles(e.target.files); e.target.value = ""; };
   $("#applyCancel").onclick = closeApplyModal;
+  // 「应用投影」里也可以随时改输出目录（之前选过就在此处重置）
+  const odb = $("#applyOutDir");
+  if (odb) odb.onclick = async () => {
+    const d = await openPicker("dir", state.outDir || "");
+    if (!d) return;
+    state.outDir = d.dir || "";
+    toast("输出位置：" + (state.outDir || "默认下载目录"), 4000);
+  };
   $("#applyModal").onclick = e => { if (e.target === $("#applyModal")) closeApplyModal(); };
   document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#applyModal").hidden) closeApplyModal(); });
   const dz = $("#applyDrop");
@@ -3411,11 +3513,13 @@ function bindApplyUI() {
  * 且选完文件正好回到地图看范围，动线连贯。
  * ===================================================================== */
 const PICKER_MODES = {
-  raster: { ext: ".tif,.tiff,.img,.vrt,.jp2", label: "影像" },
-  vector: { ext: ".geojson,.json,.shp,.zip", label: "矢量" },
-  any:    { ext: ".geojson,.json,.shp,.zip,.tif,.tiff,.img,.vrt,.jp2", label: "全部类型" }
+  raster: { ext: ".tif,.tiff,.img,.vrt,.jp2", label: "影像", title: "选择数据文件", use: "用这个文件" },
+  vector: { ext: ".geojson,.json,.shp,.zip", label: "矢量", title: "选择数据文件", use: "用这个文件" },
+  any:    { ext: ".geojson,.json,.shp,.zip,.tif,.tiff,.img,.vrt,.jp2", label: "全部类型", title: "选择数据文件", use: "用这个文件" },
+  /* 选目录：文件一律不列（免得误点），确认按钮作用于「当前所在目录」 */
+  dir:    { ext: "", label: "输出目录", title: "选择输出目录", use: "保存到这个文件夹", dirsOnly: true }
 };
-let pkState = { mode: "raster", path: "", sel: null, svc: null };
+let pkState = { mode: "raster", path: "", sel: null, svc: null, cur: null };
 
 function fmtSize(n) {
   if (n == null) return "";
@@ -3430,10 +3534,20 @@ function fmtDate(ts) {
 }
 function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 
-async function openPicker(mode) {
+async function openPicker(mode, startPath) {
   const svc = await findRasterService(2500);
+  const isDir = mode === "dir";
   if (!svc) {
-    // 首选页面内；服务不在时把原因和代价说清楚，用户确认后才允许降级
+    // 首选页面内；服务不在时把原因和代价说清楚，用户确认后才允许降级。
+    // 选目录没有系统对话框可降级（浏览器不提供），只能提示先启动服务。
+    if (isDir) {
+      await askFallback("无法选择输出目录", [
+        "原因：本机转换服务未运行（它负责列目录、写结果文件）。",
+        "影响：目录选择只能由本机服务完成，没有可替代的降级方式。",
+        "建议：先点「取消」，在对话里说「启动影像转换服务」，再回来重试。"
+      ]);
+      return null;
+    }
     const useSys = await askFallback("页面内文件浏览不可用", [
       "原因：本机转换服务未运行（它负责列目录、读文件）。",
       "影响：改用系统文件对话框后拿不到文件路径，影像转换需要把整份文件再上传一遍，大影像会明显变慢。",
@@ -3441,11 +3555,21 @@ async function openPicker(mode) {
     ]);
     return useSys ? PICKER_FALLBACK : null;
   }
-  pkState = { mode: mode || "raster", path: "", sel: null, svc: svc.base };
+  pkState = { mode: mode || "raster", path: "", sel: null, svc: svc.base, cur: null };
   $("#picker").hidden = false;
   document.body.classList.add("pk-open");
   $("#pkMode").textContent = PICKER_MODES[pkState.mode].label;
+  $("#pkTitle").textContent = PICKER_MODES[pkState.mode].title;
+  $("#pkUse").textContent = PICKER_MODES[pkState.mode].use;
+  $("#pkNew").hidden = !isDir;
   setPickSel(null);
+  if (startPath) {
+    // 上次选过就落在那儿；失败（目录被删/无权限）再退回默认起点
+    const q = new URLSearchParams({ path: startPath, ext: PICKER_MODES[pkState.mode].ext });
+    const probe = await fetch(pkState.svc + "/browse?" + q.toString(), { signal: AbortSignal.timeout(8000) })
+      .then(r => r.json()).catch(() => null);
+    if (probe && probe.ok) { renderBrowse(probe); return new Promise(resolve => { openPicker._resolve = resolve; }); }
+  }
   await browseTo("");
   return new Promise(resolve => { openPicker._resolve = resolve; });
 }
@@ -3461,6 +3585,7 @@ async function browseTo(path) {
   const list = $("#pkList");
   list.innerHTML = '<div class="pk-empty">正在读取目录…</div>';
   const q = new URLSearchParams({ path: path || "", ext: PICKER_MODES[pkState.mode].ext });
+  if (PICKER_MODES[pkState.mode].dirsOnly) q.set("mode", "dir");
   let j = null;
   try {
     j = await fetch(pkState.svc + "/browse?" + q.toString(), { signal: AbortSignal.timeout(15000) }).then(r => r.json());
@@ -3472,6 +3597,15 @@ async function browseTo(path) {
     list.innerHTML = '<div class="pk-empty err">' + escHtml(j.error || "无法读取该目录") + '</div>';
     return;
   }
+  renderBrowse(j);
+  setPickSel(null);          // 选目录模式要跟着「当前目录」刷新可用状态
+}
+
+/* 把 /browse 的返回画成列表（正常浏览与「上次目录」快速恢复共用） */
+function renderBrowse(j) {
+  const list = $("#pkList");
+  const mode = PICKER_MODES[pkState.mode];
+  pkState.cur = j;
   pkState.path = j.path;
   $("#pkPath").value = j.path;
   // 盘符 + 常用位置
@@ -3486,23 +3620,37 @@ async function browseTo(path) {
     '<button class="pk-crumb" data-p="' + escHtml(c.path) + '"' + (i === crumbs.length - 1 ? ' class="pk-crumb on"' : "") + ">" +
     escHtml(c.name) + "</button>").join('<span class="pk-slash">›</span>');
   $$("#pkCrumbs .pk-crumb").forEach(b => b.onclick = () => { setPickSel(null); browseTo(b.dataset.p); });
+  // 选目录模式：说明条 + 无文件行，确认按钮作用于当前目录
+  const note = $("#pkNote");
+  if (mode.dirsOnly) {
+    note.hidden = false;
+    const ok = j.writable !== false;
+    note.innerHTML = '结果是<b>新生成</b>的文件，原文件不动；同名时自动加序号，不会覆盖。<br>' +
+      (ok
+        ? '当前目录可用：<b>' + escHtml(j.path) + '</b>'
+        : '<span class="pk-warn">✘ 这个位置不能作为输出</span>（盘符根 / 系统目录 / 无写入权限），换个文件夹');
+  } else {
+    note.hidden = true; note.innerHTML = "";
+  }
   // 列表：目录在前，文件在后
   const rows = [];
   if (j.parent && j.parent !== j.path) {
     rows.push('<div class="pk-row dir" data-p="' + escHtml(j.parent) + '"><span class="pk-ico">↑</span><span class="pk-name">上一级</span><span class="pk-size"></span><span class="pk-date"></span></div>');
   }
   (j.dirs || []).forEach(d => rows.push(
-    '<div class="pk-row dir" data-p="' + escHtml(d.path) + '"><span class="pk-ico">▸</span><span class="pk-name">' + escHtml(d.name) + '</span><span class="pk-size"></span><span class="pk-date"></span></div>'));
+    '<div class="pk-row dir' + (d.writable === false ? " ro" : "") + '" data-p="' + escHtml(d.path) + '"><span class="pk-ico">▸</span><span class="pk-name">' + escHtml(d.name) + '</span><span class="pk-size"></span><span class="pk-date"></span></div>'));
   (j.files || []).forEach(f => rows.push(
     '<div class="pk-row file" data-p="' + escHtml(f.path) + '" data-n="' + escHtml(f.name) + '" data-s="' + f.size + '" data-m="' + f.mtime + '">' +
     '<span class="pk-ico">▤</span><span class="pk-name">' + escHtml(f.name) + "</span>" +
     '<span class="pk-size">' + fmtSize(f.size) + "</span><span class=\"pk-date\">" + fmtDate(f.mtime) + "</span></div>"));
-  list.innerHTML = rows.length ? rows.join("") : '<div class="pk-empty">这个目录里没有' + PICKER_MODES[pkState.mode].label + '文件</div>';
+  const emptyText = mode.dirsOnly ? "这里没有子文件夹" : "这个目录里没有" + mode.label + "文件";
+  list.innerHTML = rows.length ? rows.join("") : '<div class="pk-empty">' + emptyText + '</div>';
   if (j.truncated) list.innerHTML += '<div class="pk-empty">条目太多，只显示前 400 项</div>';
   // 事件：目录点进去，文件点选中（单击选中，双击直接用）
   $$("#pkList .pk-row").forEach(row => {
     if (row.classList.contains("dir")) {
       row.onclick = () => { setPickSel(null); browseTo(row.dataset.p); };
+      row.ondblclick = () => { setPickSel(null); browseTo(row.dataset.p); };
       return;
     }
     row.onclick = () => {
@@ -3532,6 +3680,18 @@ async function browseTo(path) {
 function setPickSel(f) {
   pkState.sel = f;
   const sel = $("#pkSel"), btn = $("#pkUse");
+  // 选目录模式：选中态来自「当前所在目录」，不是文件
+  if (PICKER_MODES[pkState.mode].dirsOnly) {
+    const cur = pkState.cur;
+    if (!cur) { sel.textContent = "正在读取目录…"; sel.className = "pk-sel"; btn.disabled = true; return; }
+    const ok = cur.writable !== false;
+    sel.className = "pk-sel" + (ok ? " on" : "");
+    sel.innerHTML = ok
+      ? '输出到：<span class="pk-picked">' + escHtml(cur.path) + '</span>'
+      : '<span class="pk-warn">不能输出到 ' + escHtml(cur.path) + '</span>';
+    btn.disabled = !ok;
+    return;
+  }
   if (!f) {
     sel.textContent = "未选择文件";
     sel.className = "pk-sel";
@@ -3544,16 +3704,39 @@ function setPickSel(f) {
 }
 
 async function confirmPick() {
+  if (PICKER_MODES[pkState.mode].dirsOnly) {
+    const cur = pkState.cur;
+    if (!cur || cur.writable === false) return;
+    closePicker({ dir: cur.path });
+    return;
+  }
   if (!pkState.sel) return;
   if (pkState.pending) { await pkState.pending; pkState.pending = null; }   // 等同名部件探测完成
   closePicker({ path: pkState.sel.path, name: pkState.sel.name, size: pkState.sel.size,
                 companions: pkState.sel.companions || [], missingParts: pkState.sel.missingParts || [] });
 }
 
+/* 选目录模式下的「新建文件夹」：页面内直接建，建完进去并选中 */
+async function pkNewFolder() {
+  if (!pkState.cur) return;
+  const name = window.prompt("新文件夹名称（建在 " + pkState.cur.path + " 下）", "投影输出");
+  if (!name) return;
+  try {
+    const q = new URLSearchParams({ path: pkState.cur.path, name });
+    const j = await fetch(pkState.svc + "/mkdir?" + q.toString(), { signal: AbortSignal.timeout(10000) }).then(r => r.json());
+    if (!j.ok) throw new Error(j.error || "创建失败");
+    setPickSel(null);
+    await browseTo(j.path);
+  } catch (e) {
+    toast("✘ " + ((e && e.message) || String(e)), 5200);
+  }
+}
+
 function bindPicker() {
   $("#pkBack").onclick = () => closePicker(null);
   $("#picker").onclick = e => { if (e.target === $("#picker")) closePicker(null); };   // 点遮罩关闭
   $("#pkUse").onclick = confirmPick;
+  $("#pkNew").onclick = pkNewFolder;
   $("#pkPath").onkeydown = e => {
     if (e.key === "Enter") { setPickSel(null); browseTo(e.target.value.trim()); }
   };
@@ -3593,13 +3776,14 @@ function askFallback(title, lines) {
 }
 
 /* 把用户在文件选择器里选的路径交给服务转换（不经过上传通道，服务直接读磁盘） */
-async function reprojectRasterByPath(base, path, rec, onProgress) {
+async function reprojectRasterByPath(base, path, rec, onProgress, outdir) {
   const q = new URLSearchParams({
     path,
     proj: rec.projStr,
     tag: WKT_PROJ_NAME[rec.projId] || rec.projId,
     resampling: "bilinear"
   });
+  if (outdir) q.set("outdir", outdir);
   const res = await fetch(base + "/reproject?" + q.toString(), { signal: AbortSignal.timeout(20000) });
   const j = await res.json();
   if (!j.ok) throw new Error(j.error || "转换请求被拒绝");
@@ -3782,8 +3966,11 @@ function bindUI() {
   $("#datumSel").onchange = () => { state.datum = $("#datumSel").value; renderResults(); };
   // 上传
   $("#fileInput").onchange = e => { if (e.target.files.length) handleFiles(e.target.files); e.target.value = ""; };
-  $("#btnUpload").onclick = async () => {
-    // 首选页面内选择器；服务不在时先说明原因，用户确认后才降级到系统对话框
+  $("#btnUpload").onclick = async e => {
+    // 首选页面内选择器；服务不在时先说明原因，用户确认后才降级到系统对话框。
+    // 系统对话框那条路一定会有个假的 "click"（isTrusted=false），直接不理，
+    // 否则「文件定范围」点一次就冒出系统弹窗，看着像页面内方式失效了。
+    if (e && e.isTrusted === false) return;
     const picked = await openPicker("any");
     if (picked === PICKER_FALLBACK) { $("#fileInput").click(); return; }
     if (!picked) return;

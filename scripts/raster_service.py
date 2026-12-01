@@ -275,8 +275,8 @@ except Exception as e:
 '''
 
 
-def make_dst_path(src, proj_tag, ext=None):
-    d = os.path.dirname(os.path.abspath(src))
+def make_dst_path(src, proj_tag, outdir=None, ext=None):
+    d = os.path.abspath(outdir) if outdir else os.path.dirname(os.path.abspath(src))
     stem = os.path.splitext(os.path.basename(src))[0]
     ext = ext or os.path.splitext(src)[1] or ".tif"
     out = os.path.join(d, "%s_%s%s" % (stem, proj_tag, ext))
@@ -341,6 +341,41 @@ def _safe_path(raw):
     return p
 
 
+def _writable(path):
+    """该目录能否作为输出位置：可写，且不是盘符根、不是系统目录。
+    只做提示（前端置灰），真正的拒绝在 _reproject 里。"""
+    try:
+        p = os.path.abspath(path)
+        if not os.path.isdir(p):
+            return False
+        if _blocked_outdir(p):
+            return False
+        if not os.access(p, os.W_OK):
+            return False
+        return True
+    except Exception:                                              # noqa: BLE001
+        return False
+
+
+_SYS_OUTDIRS = ("C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)",
+                "C:\\ProgramData", "/usr", "/etc", "/bin", "/sbin", "/System", "/Library")
+
+
+def _blocked_outdir(p):
+    """禁止把结果写到盘符根或系统目录（误点一下就散在 C:\\ 里，很难找）。"""
+    ap = os.path.abspath(p)
+    if os.name == "nt":
+        if re.match(r"^[A-Za-z]:[\\/]?$", ap):
+            return True
+    elif ap == "/":
+        return True
+    low = ap.lower().replace("/", "\\")
+    for s in _SYS_OUTDIRS:
+        if low == s.lower().replace("/", "\\") or low.startswith(s.lower().replace("/", "\\") + "\\"):
+            return True
+    return False
+
+
 def _crumbs(path):
     """面包屑：C:// → G://testws → ...，每级可点。"""
     parts, cur = [], os.path.abspath(path)
@@ -400,10 +435,6 @@ def _download_dir():
                 return c
     except Exception:                                              # noqa: BLE001
         pass
-    return os.path.expanduser("~")
-    for c in (os.path.expanduser("~/Downloads"), os.path.expanduser("~/下载"),
-              os.path.join(os.environ.get("USERPROFILE", ""), "Downloads")):
-        if os.path.isdir(c): return c
     return os.path.expanduser("~")
 
 
@@ -483,10 +514,52 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/upload":
                 self._upload(u)
+            elif route == "/save":
+                self._save(u)
             else:
                 self._send({"ok": False, "error": "未知接口: " + route}, 404)
         except Exception as e:                                     # noqa: BLE001
             self._send({"ok": False, "error": str(e)[:400]}, 500)
+
+    def _save(self, u):
+        """页面在浏览器里生成的成品（矢量转换后的 zip）直接写到用户选的目录。
+        走这条路的理由：让浏览器下载，Chrome 只肯往「下载」目录放、还会弹保存框，
+        用户没法决定放哪儿。字节送到本机服务就绕开浏览器的下载策略了。"""
+        q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        outdir = unquote(q.get("dir", "")).strip()
+        raw_name = unquote(q.get("name", "")).strip() or "output.zip"
+        name = os.path.basename(raw_name.replace("\\", "/"))
+        if not re.match(r'^[^\\/:*?"<>|]{1,120}$', name):
+            return self._send({"ok": False, "error": "文件名不合法"}, 400)
+        if not outdir:
+            return self._send({"ok": False, "error": "没有指定输出目录"}, 400)
+        try:
+            outdir = _safe_path(outdir)
+        except ValueError as e:
+            return self._send({"ok": False, "error": str(e)}, 400)
+        if not os.path.isdir(outdir):
+            return self._send({"ok": False, "error": "输出目录不存在：%s" % outdir}, 400)
+        if _blocked_outdir(outdir):
+            return self._send({"ok": False, "error": "不能把结果直接写到盘符根或系统目录，请选一个子文件夹"}, 400)
+        if not os.access(outdir, os.W_OK):
+            return self._send({"ok": False, "error": "这个目录没有写入权限：%s" % outdir}, 403)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return self._send({"ok": False, "error": "请求体为空"}, 400)
+        if length > 1024 ** 3:
+            return self._send({"ok": False, "error": "结果超过 1GB，请改用本机 GDAL 转换影像"}, 413)
+        data = self.rfile.read(length)
+        dst = os.path.join(outdir, name)
+        k = 2
+        while os.path.exists(dst):                                 # 绝不覆盖已有文件
+            root, ext = os.path.splitext(dst)
+            dst = "%s_%d%s" % (root, k, ext)
+            k += 1
+        tmp = dst + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dst)
+        self._send({"ok": True, "path": dst, "name": os.path.basename(dst), "bytes": len(data)})
 
     def _upload(self, u):
         """页面把影像字节直接发上来（浏览器拿不到磁盘路径，只能传内容）。
@@ -557,6 +630,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._siblings(q)
             elif route == "/browse":
                 self._browse(q)
+            elif route == "/mkdir":
+                self._mkdir(q)
             elif route == "/shutdown":
                 self._send({"ok": True})
                 threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
@@ -612,6 +687,10 @@ class Handler(BaseHTTPRequestHandler):
         only = [e.strip().lower() for e in q.get("ext", "").split(",") if e.strip()]
         if only == ["."]:            # 特殊值：不过滤（"全部"模式）
             only = []
+        # 选目录模式：只列目录（输出目录等场景，文件一律不列，免得用户误点）
+        dirs_only = q.get("mode", "") == "dir"
+        if dirs_only:
+            only = None
         if not raw:
             path = _default_start()
         else:
@@ -626,8 +705,11 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     try:
                         if e.is_dir():
-                            dirs.append({"name": e.name, "path": os.path.join(path, e.name)})
+                            dirs.append({"name": e.name, "path": os.path.join(path, e.name),
+                                         "writable": _writable(os.path.join(path, e.name))})
                         elif e.is_file():
+                            if dirs_only:
+                                continue
                             ext = os.path.splitext(e.name)[1].lower()
                             if only and ext not in only:
                                 continue
@@ -644,8 +726,27 @@ class Handler(BaseHTTPRequestHandler):
         LAST_DIR[0] = path
         self._send({"ok": True, "path": path, "parent": parent,
                     "crumbs": _crumbs(path), "dirs": dirs[:400], "files": files[:400],
+                    "writable": _writable(path),
                     "truncated": len(dirs) > 400 or len(files) > 400,
                     "places": _places(), "drives": _drives(path)})
+
+    def _mkdir(self, q):
+        """在指定目录下新建文件夹（输出目录选择器用）。只建一层，已存在就复用。"""
+        base = unquote(q.get("path", "")).strip()
+        name = unquote(q.get("name", "")).strip()
+        if not base or not name:
+            return self._send({"ok": False, "error": "缺少目录或名称"}, 400)
+        if re.search(r'[\\/:*?"<>|\r\n\t]', name) or name in (".", ".."):
+            return self._send({"ok": False, "error": "名称不能包含 \\ / : * ? \" < > | 这些字符"}, 400)
+        base = _safe_path(base)
+        if not os.path.isdir(base):
+            return self._send({"ok": False, "error": "上级目录不存在：%s" % base}, 400)
+        target = os.path.join(base, name)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except Exception as e:                                     # noqa: BLE001
+            return self._send({"ok": False, "error": "创建失败：%s" % str(e)[:200]}, 500)
+        self._send({"ok": True, "path": target})
 
     def _reproject(self, q):
         src = unquote(q.get("path", ""))
@@ -668,20 +769,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"ok": False, "error": "暂不支持直接转换 %s 格式，请先用 GDAL/QGIS 转成 GeoTIFF" % ext}, 400)
 
         tag = q.get("tag") or "proj"
-        # sid 场景：src 在 _uploads 里，输出放用户下载目录（原文件在用户手里，旁边无处可写）
+        outdir = unquote(q.get("outdir", "")).strip()
+        if outdir:
+            # 页面选了输出目录：显式指定就优先（盘符根/系统目录仍拒绝）
+            try:
+                outdir = _safe_path(outdir)
+            except ValueError as e:
+                return self._send({"ok": False, "error": str(e)}, 400)
+            if not os.path.isdir(outdir):
+                return self._send({"ok": False, "error": "输出目录不存在：%s" % outdir}, 400)
+            if _blocked_outdir(outdir):
+                return self._send({"ok": False, "error": "不能把结果直接写到盘符根或系统目录，请选一个子文件夹"}, 400)
+            if not os.access(outdir, os.W_OK):
+                return self._send({"ok": False, "error": "这个目录没有写入权限：%s" % outdir}, 403)
+        # sid 场景：src 在 _uploads 里，输出放用户选的目录，没选就放下载目录
         if sid:
-            outdir = q.get("outdir") or _download_dir()
+            outdir = outdir or _download_dir()
             os.makedirs(outdir, exist_ok=True)
             stem = os.path.splitext(os.path.basename(src))[0]
             stem = re.sub("^" + sid + "_", "", stem)               # 去掉上传时拼的 sid 前缀
-            dst = os.path.join(outdir, stem + "_" + tag + ".tif")
-            k = 2
-            while os.path.exists(dst):
-                root, ext = os.path.splitext(dst)
-                dst = root + "_" + str(k) + ext
-                k += 1
+            dst = make_dst_path(os.path.join(outdir, stem + ".tif"), tag)
         else:
-            dst = q.get("dst") or make_dst_path(src, tag)
+            dst = q.get("dst") or make_dst_path(src, tag, outdir)
         spec = {
             "src": src, "dst": dst, "proj": proj,
             "resampling": q.get("resampling", "bilinear"),
