@@ -1091,6 +1091,8 @@ body.pk-open{overflow:hidden}
         <button data-b="none">经纬网</button>
         <button data-b="img" class="on">卫星</button>
         <button data-b="vec">矢量</button>
+        <button data-b="tdt-img">天地图影像</button>
+        <button data-b="tdt-vec">天地图矢量</button>
         <button data-b="ago-img" class="test">ArcGIS 影像<span class="tag">测</span></button>
         <button data-b="ago-vec" class="test">ArcGIS 街道<span class="tag">测</span></button>
       </div>
@@ -1676,6 +1678,15 @@ const AGO_URL = {
   street:  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
 };
 const AGO_OPTS = { maxZoom: 19, maxNativeZoom: 19, attribution: "© Esri, Maxar, Earthstar Geographics（仅供测试）" };
+
+/* 天地图——经自建代理转发（key 留在服务器上，浏览器拿不到）。
+ * 代理部署见仓库 tdt_proxy.py；换服务器只改 TDT_BASE。
+ * proxy 返回的是 WGS84 瓦片（Web 墨卡托），不做 GCJ-02 纠偏，所以绘制范围框时
+ * 只对高德底图纠偏，天地图与 ArcGIS 都按真值画。 */
+const TDT_BASE  = "http://47.101.79.212/tile";
+const TDT_TOKEN = "XViwff9qcZYKeszthbyFpFi3TrOQuzSZ";
+function tdtUrl(layer) { return TDT_BASE + "/" + layer + "/{z}/{x}/{y}?t=" + TDT_TOKEN; }
+const TDT_OPTS = { maxZoom: 18, maxNativeZoom: 18, attribution: "© 天地图 tianditu.gov.cn" };
 const AMAP_OPTS = { subdomains: ["1", "2", "3", "4"], maxZoom: 18, maxNativeZoom: 18,
                     attribution: "© 高德地图 autonavi.com" };
 
@@ -1786,6 +1797,7 @@ const GCJ = (() => {
 })();
 
 /* 当前底图是否使用 GCJ-02 坐标（高德瓦片） */
+/* 只有高德瓦片是 GCJ-02；天地图、ArcGIS 都是 WGS84 直出，纠偏反而会错位 */
 function gcjOn() { return state.base === "img" || state.base === "vec"; }
 /* 地图上的经纬度（GCJ-02）→ 真值 WGS84 */
 function llWgs(ll) {
@@ -2008,6 +2020,18 @@ function applyBasemap() {
   } else if (state.base === "img") {
     baseLayer = L.tileLayer(AMAP_URL.sat, AMAP_OPTS).addTo(map);
     annoLayer = L.tileLayer(AMAP_URL.anno, AMAP_OPTS).addTo(map); // 影像上叠透明路网+注记
+  } else if (state.base === "tdt-img" || state.base === "tdt-vec") {
+    // HTTPS 页面加载 HTTP 瓦片会被浏览器当混合内容拦掉，先说清楚
+    if (location.protocol === "https:" && TDT_BASE.indexOf("https:") !== 0) {
+      toast("✘ 天地图代理是 HTTP，HTTPS 页面下会被浏览器拦截。请给代理配证书，或改用卫星/矢量底图", 6500);
+    }
+  }
+  if (state.base === "tdt-img") {
+    baseLayer = L.tileLayer(tdtUrl("img"), TDT_OPTS).addTo(map);
+    annoLayer = L.tileLayer(tdtUrl("cia"), TDT_OPTS).addTo(map);   // 影像上叠注记
+  } else if (state.base === "tdt-vec") {
+    baseLayer = L.tileLayer(tdtUrl("vec"), TDT_OPTS).addTo(map);
+    annoLayer = L.tileLayer(tdtUrl("cva"), TDT_OPTS).addTo(map);   // 矢量上叠注记
   } else if (state.base === "ago-img") {
     baseLayer = L.tileLayer(AGO_URL.imagery, AGO_OPTS).addTo(map);   // WGS84 直出，不纠偏
   } else if (state.base === "ago-vec") {
@@ -2018,7 +2042,9 @@ function applyBasemap() {
     l.on("tileload", () => tileOkCount++);
     l.on("tileerror", onTileError);
   });
-  const short = { none: "经纬网", img: "卫星", vec: "矢量", "ago-img": "ArcGIS影像", "ago-vec": "ArcGIS街道" };
+  const short = { none: "经纬网", img: "卫星", vec: "矢量",
+                  "tdt-img": "天地图影像", "tdt-vec": "天地图矢量",
+                  "ago-img": "ArcGIS影像", "ago-vec": "ArcGIS街道" };
   $("#baseBtnText").textContent = short[state.base];  // 按钮直接显示当前底图名
   // #mapStatus 平时隐藏（hidden），只在瓦片报错时由 onTileError 显示
   const ms = $("#mapStatus");
