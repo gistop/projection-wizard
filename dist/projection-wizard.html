@@ -971,6 +971,12 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 .pk-sel{flex:0 1 auto;min-width:0;max-width:calc(100% - 120px);font-size:11.5px;color:var(--muted);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pk-foot::after{content:"";flex:1}          /* 把按钮推到右侧，但选择文字紧贴左边不被拉散 */
+/* 降级确认浮层 */
+.fb-modal{max-width:400px}
+.fb-lead{color:var(--muted);font-size:12px;line-height:1.75;margin:0 0 14px}
+.fb-acts{display:flex;gap:8px;justify-content:flex-end}
+.fb-acts .fb-go{border-color:var(--warn);color:var(--warn)}
+.fb-acts .fb-go:hover{background:rgba(255,180,0,.1)}
 .pk-sel.on{color:var(--text)}
 .pk-picked{font-weight:600}
 .pk-picked-meta{color:var(--muted);margin-left:8px;font-size:10.5px}
@@ -1027,7 +1033,8 @@ body.pk-open{overflow:hidden}
         <button id="btnDraw" class="primary">⬚ 地图框选</button>
         <button id="btnUpload">◱ 文件定范围</button>
         <button id="btnClearData" hidden>✕ 清除数据</button>
-        <input id="fileInput" type="file" multiple accept=".geojson,.json,.shp,.prj,.dbf,.zip,.tif,.tiff">
+        <input id="fileInput" type="file" multiple hidden
+               accept=".geojson,.json,.shp,.prj,.dbf,.zip,.tif,.tiff">
       </div>
       <div id="fileInfo"></div>
       <button class="adv-toggle" id="btnBBox" aria-expanded="false" aria-controls="bboxWrap"
@@ -1106,7 +1113,9 @@ body.pk-open{overflow:hidden}
     </div>
     <div id="applyMsg"></div>
     <div class="m-foot"><button id="applyCancel">取消</button></div>
-    <input id="applyInput" type="file" multiple accept=".geojson,.json,.shp,.prj,.dbf,.shx,.zip">
+    <input id="applyInput" type="file" multiple hidden
+           accept=".geojson,.json,.shp,.prj,.dbf,.shx,.zip">
+    <!-- 系统文件对话框已弃用：见 #picker -->
   </div>
 </div>
 <div id="toast"></div>
@@ -3209,9 +3218,8 @@ async function reprojectRasterBySid(base, sid, rec, onProgress) {
 async function applyVectorViaPicker() {
   const rec = applyRec; if (!rec) return;
   const msg = $("#applyMsg");
-  const svc = await findRasterService(1200);
-  if (!svc) { $("#applyInput").click(); return; }      // 降级：系统弹窗
   const picked = await openPicker("vector");
+  if (picked === PICKER_FALLBACK) { $("#applyInput").click(); return; }
   if (!picked) return;
   msg.className = "m-run";
   msg.textContent = "正在读取 " + picked.name + " …";
@@ -3425,8 +3433,13 @@ function escHtml(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt
 async function openPicker(mode) {
   const svc = await findRasterService(2500);
   if (!svc) {
-    toast("文件浏览需要本机服务：请在对话里说「启动影像转换服务」", 5200);
-    return null;
+    // 首选页面内；服务不在时把原因和代价说清楚，用户确认后才允许降级
+    const useSys = await askFallback("页面内文件浏览不可用", [
+      "原因：本机转换服务未运行（它负责列目录、读文件）。",
+      "影响：改用系统文件对话框后拿不到文件路径，影像转换需要把整份文件再上传一遍，大影像会明显变慢。",
+      "建议：先取消，在对话里说「启动影像转换服务」，再回来重试。"
+    ]);
+    return useSys ? PICKER_FALLBACK : null;
   }
   pkState = { mode: mode || "raster", path: "", sel: null, svc: svc.base };
   $("#picker").hidden = false;
@@ -3546,6 +3559,36 @@ function bindPicker() {
   };
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && !$("#picker").hidden) closePicker(null);
+  });
+}
+
+/* openPicker 的返回值除了 picked / null，还可能是这个哨兵：
+   表示用户已看过降级说明、明确选择改用系统对话框。 */
+const PICKER_FALLBACK = Symbol("picker-fallback");
+
+/* 降级确认浮层：先说清为什么、有什么代价，用户点「仍用系统对话框」才继续。
+   返回 Promise<boolean>；Esc / 点遮罩 / 取消 → false。 */
+function askFallback(title, lines) {
+  return new Promise(resolve => {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    mask.innerHTML =
+      '<div class="modal fb-modal" role="alertdialog" aria-modal="true" aria-labelledby="fbTitle">' +
+        '<h3 id="fbTitle">' + esc(title) + '</h3>' +
+        '<p class="fb-lead">' + lines.map(esc).join("<br>") + '</p>' +
+        '<div class="fb-acts">' +
+          '<button class="fb-cancel">取消</button>' +
+          '<button class="fb-go">仍用系统对话框</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(mask);
+    const done = v => { mask.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
+    const onKey = e => { if (e.key === "Escape") done(false); };
+    mask.querySelector(".fb-cancel").onclick = () => done(false);
+    mask.querySelector(".fb-go").onclick = () => done(true);
+    mask.onclick = e => { if (e.target === mask) done(false); };
+    document.addEventListener("keydown", onKey);
+    setTimeout(() => { const b = mask.querySelector(".fb-cancel"); if (b) b.focus(); }, 30);
   });
 }
 
@@ -3738,14 +3781,15 @@ function bindUI() {
   // 基准
   $("#datumSel").onchange = () => { state.datum = $("#datumSel").value; renderResults(); };
   // 上传
+  $("#fileInput").onchange = e => { if (e.target.files.length) handleFiles(e.target.files); e.target.value = ""; };
   $("#btnUpload").onclick = async () => {
-    const svc = await findRasterService(1200);
-    if (!svc) { $("#fileInput").click(); return; }        // 服务不在：退回系统弹窗（功能降级）
+    // 首选页面内选择器；服务不在时先说明原因，用户确认后才降级到系统对话框
     const picked = await openPicker("any");
+    if (picked === PICKER_FALLBACK) { $("#fileInput").click(); return; }
     if (!picked) return;
     await loadPickedFile(picked);
   };
-  $("#fileInput").onchange = e => { if (e.target.files.length) handleFiles(e.target.files); e.target.value = ""; };
+
   bindApplyUI();
   bindPicker();
   // 窗口尺寸变化 → 重绘预览
