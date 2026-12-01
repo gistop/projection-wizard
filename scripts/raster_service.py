@@ -319,6 +319,71 @@ JOBS = Jobs()
 LAST_ACTIVE = time.time()
 UPLOADS = {}
 UPLOCK = threading.Lock()
+LAST_DIR = [""]          # 文件选择器上次停留的目录
+
+def _default_start():
+    """文件选择器的初始目录：上次用过的 → 桌面 → 文档 → 下载 → 主目录。"""
+    for c in (LAST_DIR[0], os.path.join(os.path.expanduser("~"), "Desktop"),
+              os.path.join(os.path.expanduser("~"), "桌面"),
+              os.path.join(os.path.expanduser("~"), "Documents"),
+              os.path.join(os.path.expanduser("~"), "文档"),
+              _download_dir()):
+        if c and os.path.isdir(c):
+            return os.path.abspath(c)
+    return os.path.abspath(os.path.expanduser("~"))
+
+
+def _safe_path(raw):
+    """规整用户给的路径；非法抛 ValueError。"""
+    if not raw:
+        raise ValueError("路径为空")
+    p = os.path.abspath(os.path.normpath(os.path.expanduser(str(raw))))
+    return p
+
+
+def _crumbs(path):
+    """面包屑：C:// → G://testws → ...，每级可点。"""
+    parts, cur = [], os.path.abspath(path)
+    while True:
+        head, tail = os.path.split(cur)
+        if tail:
+            parts.append({"name": tail, "path": cur})
+            cur = head
+        else:
+            if head:
+                parts.append({"name": head, "path": head})
+            break
+    return list(reversed(parts))
+
+
+def _drives(cur=""):
+    """可用盘符（Windows）；非 Windows 返根目录。"""
+    out = []
+    if os.name == "nt":
+        import string
+        for ch in string.ascii_uppercase:
+            d = ch + ":\\"
+            if os.path.exists(d):
+                out.append({"name": ch + ":", "path": d, "on": os.path.abspath(cur).upper().startswith(ch + ":")})
+    else:
+        out.append({"name": "/", "path": "/", "on": cur == "/"})
+    return out
+
+
+def _places():
+    """常用位置。"""
+    home = os.path.expanduser("~")
+    cands = [("桌面", os.path.join(home, "Desktop")), ("桌面", os.path.join(home, "桌面")),
+             ("文档", os.path.join(home, "Documents")), ("文档", os.path.join(home, "文档")),
+             ("下载", os.path.join(home, "Downloads")), ("下载", os.path.join(home, "下载")),
+             ("主目录", home)]
+    seen, out = set(), []
+    for name, p in cands:
+        if os.path.isdir(p) and os.path.abspath(p) not in seen:
+            seen.add(os.path.abspath(p))
+            out.append({"name": name, "path": os.path.abspath(p)})
+    return out
+
 
 def _download_dir():
     """用户下载目录（用于上传通道的输出落盘）。"""
@@ -365,8 +430,9 @@ def run_job(jid, spec, pyexe):
                 "py": payload.get("py"),
             })
         else:
-            err = payload.get("error") or (p.stderr or "")[-500:] or "未知错误"
-            raw = payload.get("raw") or ""
+            err = payload.get("error") or "未知错误"
+            raw = (payload.get("raw") or "") or ((p.stderr or "")[-400:]) or ((p.stdout or "")[-300:])
+            log("job %s 失败 rc=%s err=%s raw=%s" % (jid, p.returncode, str(err)[:120], str(raw)[:200]))
             JOBS.update(jid, state="error", msg=str(err)[:600], raw=str(raw)[:400])
     except subprocess.TimeoutExpired:
         JOBS.update(jid, state="error", msg="转换超时（超过 1 小时），已中止")
@@ -485,6 +551,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"ok": bool(it), "job": it} if it else {"ok": False, "error": "任务不存在"})
             elif route == "/reveal":
                 self._reveal(q.get("path", ""))
+            elif route == "/browse":
+                self._browse(q)
             elif route == "/shutdown":
                 self._send({"ok": True})
                 threading.Thread(target=lambda: (time.sleep(0.3), os._exit(0)), daemon=True).start()
@@ -492,6 +560,45 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"ok": False, "error": "未知接口: " + route}, 404)
         except Exception as e:                                     # noqa: BLE001
             self._send({"ok": False, "error": str(e)[:400]}, 500)
+
+    def _browse(self, q):
+        """列目录（页面内文件选择器用）。只返回目录 + 指定扩展名的文件，不做缩略图。"""
+        raw = unquote(q.get("path", "")).strip()
+        only = [e.strip().lower() for e in q.get("ext", "").split(",") if e.strip()]
+        if not raw:
+            path = _default_start()
+        else:
+            path = _safe_path(raw)
+        if not path or not os.path.isdir(path):
+            return self._send({"ok": False, "error": "无法访问该目录：%s" % (raw or "（空）")}, 400)
+        dirs, files = [], []
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    if e.name.startswith(".") or e.name.startswith("$"):
+                        continue
+                    try:
+                        if e.is_dir():
+                            dirs.append({"name": e.name, "path": os.path.join(path, e.name)})
+                        elif e.is_file():
+                            ext = os.path.splitext(e.name)[1].lower()
+                            if only and ext not in only:
+                                continue
+                            st = e.stat()
+                            files.append({"name": e.name, "path": os.path.join(path, e.name),
+                                          "size": st.st_size, "mtime": int(st.st_mtime), "ext": ext})
+                    except (PermissionError, OSError):
+                        continue
+        except PermissionError:
+            return self._send({"ok": False, "error": "没有权限读取：%s" % path}, 403)
+        dirs.sort(key=lambda x: x["name"].lower())
+        files.sort(key=lambda x: x["name"].lower())
+        parent = os.path.dirname(path.rstrip("\\/")) or path
+        LAST_DIR[0] = path
+        self._send({"ok": True, "path": path, "parent": parent,
+                    "crumbs": _crumbs(path), "dirs": dirs[:400], "files": files[:400],
+                    "truncated": len(dirs) > 400 or len(files) > 400,
+                    "places": _places(), "drives": _drives(path)})
 
     def _reproject(self, q):
         src = unquote(q.get("path", ""))
