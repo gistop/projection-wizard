@@ -3204,6 +3204,37 @@ async function reprojectRasterBySid(base, sid, rec, onProgress) {
   }
 }
 
+/* 弹窗里的「选择文件」（矢量）：与「文件定范围」共用同一个浮层。
+ * 服务不在时退回系统弹窗（降级），行为与「文件定范围」保持一致。 */
+async function applyVectorViaPicker() {
+  const rec = applyRec; if (!rec) return;
+  const msg = $("#applyMsg");
+  const svc = await findRasterService(1200);
+  if (!svc) { $("#applyInput").click(); return; }      // 降级：系统弹窗
+  const picked = await openPicker("vector");
+  if (!picked) return;
+  msg.className = "m-run";
+  msg.textContent = "正在读取 " + picked.name + " …";
+  try {
+    const files = [];
+    const list = (picked.companions && picked.companions.length)
+      ? picked.companions
+      : [{ path: picked.path, ext: (picked.name.match(/\.[^.]+$/) || [""])[0] }];
+    for (const c of list) {
+      const b = await fetch(pkState.svc + "/raw?path=" + encodeURIComponent(c.path)).then(r => r.arrayBuffer());
+      files.push(new File([b], picked.name.replace(/\.[^.]*$/, "") + (c.ext || "")));
+    }
+    const { fc, baseName } = await loadVectorFiles(files);
+    msg.textContent = "正在按「" + rec.nameZh + "」转换…";
+    const r = await runApply(rec, fc, { baseName });
+    closeApplyModal();
+    toast("已按「" + rec.nameZh + "」生成 " + r.fileName + "（" + r.count + " 个要素，原文件未改动）", 5200);
+  } catch (e) {
+    msg.className = "m-err";
+    msg.textContent = "✘ " + ((e && e.message) || String(e));
+  }
+}
+
 /* 弹窗里的「选择影像」：先用页面内文件选择器拿路径 → 服务直接读磁盘（大影像不用上传）
  * 选择器需要本机服务；服务不在时提示回对话启动。 */
 async function applyRasterViaPicker(rec) {
@@ -3351,7 +3382,7 @@ async function applyPickedFiles(files) {
   }
 }
 function bindApplyUI() {
-  $("#applyPick").onclick = () => $("#applyInput").click();
+  $("#applyPick").onclick = () => applyVectorViaPicker();
   $("#applyRaster").onclick = () => { if (applyRec) applyRasterViaPicker(applyRec); };
   $("#applyInput").onchange = e => { applyPickedFiles(e.target.files); e.target.value = ""; };
   $("#applyCancel").onclick = closeApplyModal;
