@@ -551,6 +551,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send({"ok": bool(it), "job": it} if it else {"ok": False, "error": "任务不存在"})
             elif route == "/reveal":
                 self._reveal(q.get("path", ""))
+            elif route == "/raw":
+                self._raw(q)
+            elif route == "/siblings":
+                self._siblings(q)
             elif route == "/browse":
                 self._browse(q)
             elif route == "/shutdown":
@@ -561,10 +565,53 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                                     # noqa: BLE001
             self._send({"ok": False, "error": str(e)[:400]}, 500)
 
+    def _raw(self, q):
+        """把文件原始字节发回页面（页面内解析用：GeoJSON / SHP 组件 / 影像头）。
+        只允许读文件，不允许列目录穿透；限 300MB 防误点巨大影像。"""
+        raw = unquote(q.get("path", ""))
+        if not raw:
+            return self._send({"ok": False, "error": "缺少路径"}, 400)
+        try:
+            path = _safe_path(raw)
+        except ValueError as e:
+            return self._send({"ok": False, "error": str(e)}, 400)
+        if not os.path.isfile(path):
+            return self._send({"ok": False, "error": "文件不存在：%s" % path}, 404)
+        size = os.path.getsize(path)
+        if size > 300 * 1024 ** 2:
+            return self._send({"ok": False, "error": "文件超过 300MB，页面内解析会占用过多内存；请改用「应用投影」由服务直接转换"}, 413)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in CORS.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _siblings(self, q):
+        """选 .shp 时自动配同名 .prj/.dbf/.shx——避免让用户在目录浏览器里多选。"""
+        raw = unquote(q.get("path", ""))
+        if not raw:
+            return self._send({"ok": False, "error": "缺少路径"}, 400)
+        base, ext = os.path.splitext(raw)
+        if ext.lower() != ".shp":
+            return self._send({"ok": True, "path": raw, "companions": []})
+        out = []
+        for e in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+            p2 = base + e
+            if os.path.exists(p2):
+                out.append({"ext": e, "path": p2, "size": os.path.getsize(p2)})
+        missing = [e for e in (".dbf", ".prj") if not os.path.exists(base + e)]
+        self._send({"ok": True, "path": raw, "base": base, "companions": out, "missing": missing})
+
     def _browse(self, q):
         """列目录（页面内文件选择器用）。只返回目录 + 指定扩展名的文件，不做缩略图。"""
         raw = unquote(q.get("path", "")).strip()
         only = [e.strip().lower() for e in q.get("ext", "").split(",") if e.strip()]
+        if only == ["."]:            # 特殊值：不过滤（"全部"模式）
+            only = []
         if not raw:
             path = _default_start()
         else:

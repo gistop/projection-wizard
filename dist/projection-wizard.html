@@ -908,10 +908,22 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
   main{grid-template-columns:290px 1fr 360px}
 }
 /* ============ 文件选择器（方案 C：临时接管 #main）============ */
-#picker{flex:1;display:flex;flex-direction:column;min-height:0;height:100%;background:var(--panel);
-  animation:pkIn .22s cubic-bezier(.22,1,.36,1)}
+/* 文件选择器：居中模态浮层。比"接管整页"更克制——背景页保留轮廓，用户知道
+   这是一次临时的选择动作，选完就回到原处；也避免宽屏下整页闪一下变成列表。 */
+#picker{position:fixed;inset:0;z-index:3000;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.52);animation:pkFade .16s ease-out}
 #picker[hidden]{display:none}
-@keyframes pkIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+#picker .pk-box{width:min(660px,calc(100vw - 24px));height:min(520px,calc(100vh - 40px));
+  display:flex;flex-direction:column;
+  background:var(--panel);border:1px solid var(--border);border-radius:9px;overflow:hidden;
+  box-shadow:0 18px 56px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.04);
+  animation:pkIn .22s cubic-bezier(.22,1,.36,1)}
+/* 窄屏（WorkBuddy 右栏）：两边各留 12px，让背景页仍露出一条轮廓，浮层语义更清楚 */
+@media (max-width:800px){
+  #picker .pk-box{width:calc(100vw - 24px);height:calc(100vh - 32px)}
+}
+@keyframes pkFade{from{opacity:0}to{opacity:1}}
+@keyframes pkIn{from{opacity:0;transform:translateY(8px) scale(.99)}to{opacity:1;transform:none}}
 /* 顶部条：明确的"临时进入"语义，左侧返回箭头，右侧显示当前在选什么 */
 .pk-bar{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--border);
   background:var(--panel2);flex:none}
@@ -964,10 +976,8 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 .pk-picked-meta{color:var(--muted);margin-left:8px;font-size:10.5px}
 #pkUse{flex:none;min-width:96px}
 #pkUse:disabled{opacity:.45;cursor:not-allowed}
-/* 进入选择模式：主内容区让位（窄栏下 #main 是唯一滚动容器，此时改为不滚动） */
-#main.picking{overflow:hidden !important}
-#main.picking > aside,#main.picking > #mapWrap,#main.picking > #results{display:none}
-#main.picking{display:flex;flex-direction:column}
+/* 浮层打开时锁住背景滚动，避免滚轮穿透 */
+body.pk-open{overflow:hidden}
 
 /* 窄面板（WorkBuddy 右栏）：单一滚动容器 + 地图吸顶，避免嵌套滚动把第 2 步挤出视野 */
 @media (max-width:1100px){
@@ -989,6 +999,7 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
 <main id="main">
   <!-- ============ 文件选择器（方案 C：临时接管 #main）============ -->
   <div id="picker" hidden>
+   <div class="pk-box">
     <div class="pk-bar">
       <button id="pkBack" class="pk-back" title="返回">←</button>
       <div class="pk-title">选择数据文件</div>
@@ -1005,6 +1016,7 @@ h3.sec{font-size:12px;color:var(--muted);margin:14px 0 6px;font-weight:600;
       <div class="pk-sel" id="pkSel">未选择文件</div>
       <button id="pkUse" class="primary" disabled>用这个文件</button>
     </div>
+   </div>
   </div>
   <!-- ============ STEP 1 & 2 ============ -->
   <aside>
@@ -3360,8 +3372,9 @@ function bindApplyUI() {
  * 且选完文件正好回到地图看范围，动线连贯。
  * ===================================================================== */
 const PICKER_MODES = {
-  raster: { ext: ".tif,.tiff,.img,.vrt,.jp2", label: "影像", accept: [".tif", ".tiff", ".img", ".vrt", ".jp2"] },
-  vector: { ext: ".geojson,.json,.shp,.zip", label: "矢量", accept: [".geojson", ".json", ".shp", ".zip"] }
+  raster: { ext: ".tif,.tiff,.img,.vrt,.jp2", label: "影像" },
+  vector: { ext: ".geojson,.json,.shp,.zip", label: "矢量" },
+  any:    { ext: ".geojson,.json,.shp,.zip,.tif,.tiff,.img,.vrt,.jp2", label: "全部类型" }
 };
 let pkState = { mode: "raster", path: "", sel: null, svc: null };
 
@@ -3385,9 +3398,8 @@ async function openPicker(mode) {
     return null;
   }
   pkState = { mode: mode || "raster", path: "", sel: null, svc: svc.base };
-  closeApplyModal();                       // 选择器接管全屏，旧弹窗必须先收起来
-  $("#main").classList.add("picking");
   $("#picker").hidden = false;
+  document.body.classList.add("pk-open");
   $("#pkMode").textContent = PICKER_MODES[pkState.mode].label;
   setPickSel(null);
   await browseTo("");
@@ -3395,8 +3407,8 @@ async function openPicker(mode) {
 }
 
 function closePicker(result) {
-  $("#main").classList.remove("picking");
   $("#picker").hidden = true;
+  document.body.classList.remove("pk-open");
   const r = openPicker._resolve; openPicker._resolve = null;
   if (r) r(result || null);
 }
@@ -3451,7 +3463,23 @@ async function browseTo(path) {
     }
     row.onclick = () => {
       $$("#pkList .pk-row").forEach(r => r.classList.toggle("sel", r === row));
-      setPickSel({ path: row.dataset.p, name: row.dataset.n, size: +row.dataset.s, mtime: +row.dataset.m });
+      const f = { path: row.dataset.p, name: row.dataset.n, size: +row.dataset.s, mtime: +row.dataset.m };
+      setPickSel(f);
+      // .shp 自动配同名 .prj/.dbf/.shx，用户不必多选。
+      // 请求挂在 pkState.pending 上，确认时 await——否则用户手快会拿到还没回来的结果。
+      pkState.pending = null;
+      if (/\.shp$/i.test(f.name)) {
+        pkState.pending = fetch(pkState.svc + "/siblings?path=" + encodeURIComponent(f.path))
+          .then(r => r.json()).then(j => {
+            if (!j.ok) return;
+            pkState.sel.companions = j.companions || [];
+            pkState.sel.missingParts = j.missing || [];
+            const miss = pkState.sel.missingParts.length
+              ? '　<span class="pk-warn">缺 ' + pkState.sel.missingParts.join(" ") + '</span>' : "";
+            $("#pkSel").innerHTML += '<span class="pk-picked-meta">· 已自动带上 ' +
+              Math.max(0, j.companions.length - 1) + ' 个同名文件</span>' + miss;
+          }).catch(() => {});
+      }
     };
     row.ondblclick = () => { row.onclick(); confirmPick(); };
   });
@@ -3471,13 +3499,16 @@ function setPickSel(f) {
   btn.disabled = false;
 }
 
-function confirmPick() {
+async function confirmPick() {
   if (!pkState.sel) return;
-  closePicker({ path: pkState.sel.path, name: pkState.sel.name, size: pkState.sel.size });
+  if (pkState.pending) { await pkState.pending; pkState.pending = null; }   // 等同名部件探测完成
+  closePicker({ path: pkState.sel.path, name: pkState.sel.name, size: pkState.sel.size,
+                companions: pkState.sel.companions || [], missingParts: pkState.sel.missingParts || [] });
 }
 
 function bindPicker() {
   $("#pkBack").onclick = () => closePicker(null);
+  $("#picker").onclick = e => { if (e.target === $("#picker")) closePicker(null); };   // 点遮罩关闭
   $("#pkUse").onclick = confirmPick;
   $("#pkPath").onkeydown = e => {
     if (e.key === "Enter") { setPickSel(null); browseTo(e.target.value.trim()); }
@@ -3512,6 +3543,40 @@ async function pollJob(base, jid, onProgress) {
     if (job.state === "done") return job.result;
     if (job.state === "error") throw new Error(job.msg || "转换失败");
     if (Date.now() - t0 > 3600e3) throw new Error("转换超时");
+  }
+}
+
+/* 把文件选择器选中的路径交给解析流程。
+ * 影像：服务读文件头取范围，并记住路径——之后点「应用投影」零点击。
+ * 矢量：服务读出字节后仍走浏览器内解析（GeoJSON/SHP 都不需要重投影服务）。 */
+async function loadPickedFile(picked) {
+  const info = $("#fileInfo");
+  info.className = "";
+  try {
+    const ext = (picked.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+    if (RASTER_EXT.test(picked.name)) {
+      const bytes = await fetch(pkState.svc + "/raw?path=" + encodeURIComponent(picked.path))
+        .then(r => { if (!r.ok) throw new Error("读取影像失败"); return r.blob(); })
+        .then(b => b.arrayBuffer());
+      const file = new File([bytes], picked.name);
+      await handleFiles([file]);
+      // 关键：把路径留在 uploadMeta 上，后续「应用投影」直接用它，不必再选
+      state.uploadMeta.path = picked.path;
+      const fi = $("#fileInfo .fi-meta");
+      if (fi) fi.textContent += "　· 已记住路径，应用投影无需再选";
+      return;
+    }
+    // 矢量：连同同名部件一起取（.shp 已由 /siblings 配上）
+    const files = [];
+    const list = (picked.companions && picked.companions.length) ? picked.companions : [{ path: picked.path, ext }];
+    for (const c of list) {
+      const b = await fetch(pkState.svc + "/raw?path=" + encodeURIComponent(c.path)).then(r => r.arrayBuffer());
+      files.push(new File([b], picked.name.replace(/\.[^.]*$/, "") + (c.ext || ext)));
+    }
+    await handleFiles(files);
+  } catch (e) {
+    info.className = "err";
+    info.textContent = "✘ " + ((e && e.message) || String(e));
   }
 }
 
@@ -3642,7 +3707,13 @@ function bindUI() {
   // 基准
   $("#datumSel").onchange = () => { state.datum = $("#datumSel").value; renderResults(); };
   // 上传
-  $("#btnUpload").onclick = () => $("#fileInput").click();
+  $("#btnUpload").onclick = async () => {
+    const svc = await findRasterService(1200);
+    if (!svc) { $("#fileInput").click(); return; }        // 服务不在：退回系统弹窗（功能降级）
+    const picked = await openPicker("any");
+    if (!picked) return;
+    await loadPickedFile(picked);
+  };
   $("#fileInput").onchange = e => { if (e.target.files.length) handleFiles(e.target.files); e.target.value = ""; };
   bindApplyUI();
   bindPicker();
