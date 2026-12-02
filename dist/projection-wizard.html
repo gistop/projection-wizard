@@ -1683,7 +1683,7 @@ const AGO_OPTS = { maxZoom: 19, maxNativeZoom: 19, attribution: "© Esri, Maxar,
  * 代理部署见仓库 tdt_proxy.py；换服务器只改 TDT_BASE。
  * proxy 返回的是 WGS84 瓦片（Web 墨卡托），不做 GCJ-02 纠偏，所以绘制范围框时
  * 只对高德底图纠偏，天地图与 ArcGIS 都按真值画。 */
-const TDT_BASE  = "http://47.101.79.212/tile";
+const TDT_BASE  = "http://47.116.32.196/tile";
 const TDT_TOKEN = "XViwff9qcZYKeszthbyFpFi3TrOQuzSZ";
 function tdtUrl(layer) { return TDT_BASE + "/" + layer + "/{z}/{x}/{y}?t=" + TDT_TOKEN; }
 const TDT_OPTS = { maxZoom: 18, maxNativeZoom: 18, attribution: "© 天地图 tianditu.gov.cn" };
