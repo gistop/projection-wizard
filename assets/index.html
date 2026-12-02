@@ -1085,13 +1085,13 @@ body.pk-open{overflow:hidden}
     <div id="map"></div>
     <div id="mapBar">
       <button id="baseBtn" title="切换底图" aria-haspopup="true" aria-expanded="false">
-        <span id="baseBtnText">卫星</span><span class="bv">▼</span>
+        <span id="baseBtnText">天地图影像</span><span class="bv">▼</span>
       </button>
       <div class="seg" id="baseSeg">
         <button data-b="none">经纬网</button>
-        <button data-b="img" class="on">卫星</button>
+        <button data-b="img">卫星</button>
         <button data-b="vec">矢量</button>
-        <button data-b="tdt-img">天地图影像</button>
+        <button data-b="tdt-img" class="on">天地图影像</button>
         <button data-b="tdt-vec">天地图矢量</button>
         <button data-b="ago-img" class="test">ArcGIS 影像<span class="tag">测</span></button>
         <button data-b="ago-vec" class="test">ArcGIS 街道<span class="tag">测</span></button>
@@ -1207,7 +1207,7 @@ const state = {
   extent: null,                          // 派生量 {dlon,center,scale,ratio,cat,tropic}
   recs: [],                              // 当前推荐列表
   selIdx: 0,                             // 选中的推荐卡片
-  base: "img",                           // none/img/vec（默认卫星，更直观）
+  base: "tdt-img",                       // 默认天地图影像（经自建代理，WGS84 直出）
   drawing: false,
   outDir: ""                             // 影像输出目录（用户选过一次就沿用）
 };
