@@ -3250,6 +3250,76 @@ async function uploadRaster(file) {
 }
 
 /* 调服务做转换（sid 引用上传的影像），轮询进度 */
+/* ---------------------------------------------------------------------------
+ * 栅格引擎按需准备（渐进式披露）
+ *
+ * 地图框选、矢量定范围、矢量转换、读影像文件头 都不需要 GDAL。
+ * 只有真正「影像转投影」时才需要，此时若本机没有引擎，先问用户再下载。
+ * 依赖约 193 MB、2–3 分钟，装一次长期有效。
+ * ------------------------------------------------------------------------- */
+async function ensureRasterEngine(base, onProgress) {
+  const get = async () => fetch(base + "/engine", { signal: AbortSignal.timeout(15000) })
+    .then(r => r.json()).catch(() => null);
+
+  let st = await get();
+  if (!st || !st.raster) return true;          // 老版服务没有这个接口，直接放行
+  let r = st.raster;
+  if (r.state === "ready") return true;
+
+  // 没装：先问用户
+  if (r.state !== "installing") {
+    const ok = await askEngineInstall();
+    if (!ok) return false;
+  }
+
+  // 用户同意 → 让服务开始装，轮询到就绪
+  await fetch(base + "/engine?prepare=1", { signal: AbortSignal.timeout(15000) }).catch(() => null);
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise(r2 => setTimeout(r2, 1500));
+    st = await get();
+    if (!st || !st.raster) return true;
+    r = st.raster;
+    if (r.state === "ready") return true;
+    if (r.state === "failed") throw new Error(r.error || "依赖安装失败");
+    if (onProgress) onProgress({ state: "engine", msg: "正在准备影像引擎…" },
+                               (Date.now() - t0) / 1000);
+    if (Date.now() - t0 > 20 * 60e3) throw new Error("依赖安装超时，请检查网络后重试");
+  }
+}
+
+/* 确认浮层：说明要下多少、多久、装在哪、能不能不装。
+   结构沿用 askFallback()（.modal-mask / .modal.fb-modal / .fb-lead / .fb-acts），
+   不要另造一套样式，否则宽度与按钮风格会和其它浮层不一致。 */
+function askEngineInstall() {
+  return new Promise(resolve => {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    mask.innerHTML =
+      '<div class="modal fb-modal" role="alertdialog" aria-modal="true" aria-labelledby="engTitle">' +
+        '<h3 id="engTitle">影像转换需要先准备引擎</h3>' +
+        '<p class="fb-lead">' +
+          '本机没找到 GDAL / QGIS / ArcGIS 自带的栅格引擎。<br>' +
+          '转换前需下载约 <b>193 MB</b> 依赖，首次约 <b>2–3 分钟</b>，装一次长期有效。<br><br>' +
+          '装在技能目录的 scripts/_venv 下，不污染系统 Python；删掉该目录即可完全清理。<br><br>' +
+          '只做「地图框选 / 矢量定范围 / 矢量转换」的话不需要它，可以取消。' +
+        '</p>' +
+        '<div class="fb-acts">' +
+          '<button class="fb-cancel">取消</button>' +
+          '<button class="fb-go">下载并继续</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(mask);
+    const done = v => { mask.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
+    const onKey = e => { if (e.key === "Escape") done(false); };
+    mask.querySelector(".fb-cancel").onclick = () => done(false);
+    mask.querySelector(".fb-go").onclick = () => done(true);
+    mask.onclick = e => { if (e.target === mask) done(false); };
+    document.addEventListener("keydown", onKey);
+    setTimeout(() => { const b = mask.querySelector(".fb-cancel"); if (b) b.focus(); }, 30);
+  });
+}
+
 async function reprojectRasterBySid(base, sid, rec, onProgress, outdir) {
   const q = new URLSearchParams({
     sid,
@@ -3258,6 +3328,7 @@ async function reprojectRasterBySid(base, sid, rec, onProgress, outdir) {
     resampling: "bilinear"
   });
   if (outdir) q.set("outdir", outdir);
+  if (!await ensureRasterEngine(base, onProgress)) return null;   // 用户取消或引擎未就绪
   const res = await fetch(base + "/reproject?" + q.toString(), { signal: AbortSignal.timeout(20000) });
   const j = await res.json();
   if (!j.ok) throw new Error(j.error || "转换请求被拒绝");
@@ -3352,6 +3423,7 @@ async function applyRasterViaPicker(rec) {
     const r = await reprojectRasterByPath(svc, picked.path, rec, (job, sec) => {
       msg.textContent = "正在转换…已用 " + sec.toFixed(0) + " 秒";
     }, outdir);
+    if (!r) { closeApplyModal(); return; }     // 用户放弃安装引擎
     closeApplyModal();
     showRasterResult(r, svc, rec);
   } catch (e) {
@@ -3417,6 +3489,7 @@ async function applyRasterFlow(rec, known) {
     const r = await reprojectRasterBySid(svc.base, up.sid, rec, (job, sec) => {
       say("m-run", "正在转换…已用 " + sec.toFixed(0) + " 秒");
     }, outdir);
+    if (!r) { closeApplyModal(); return; }     // 用户放弃安装引擎
     closeApplyModal();
     showRasterResult(r, svc.base, rec);
   } catch (e) {
@@ -3810,6 +3883,7 @@ async function reprojectRasterByPath(base, path, rec, onProgress, outdir) {
     resampling: "bilinear"
   });
   if (outdir) q.set("outdir", outdir);
+  if (!await ensureRasterEngine(base, onProgress)) return null;   // 用户取消或引擎未就绪
   const res = await fetch(base + "/reproject?" + q.toString(), { signal: AbortSignal.timeout(20000) });
   const j = await res.json();
   if (!j.ok) throw new Error(j.error || "转换请求被拒绝");

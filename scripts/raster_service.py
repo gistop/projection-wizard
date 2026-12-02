@@ -14,8 +14,12 @@ http://127.0.0.1:<port> 打开）通过 GET 请求把「文件路径 + 投影参
 环境策略（缺什么装什么，不污染系统 Python）：
   1. 本机已有 OSGeo4W / GDAL 的 python 绑定 → 直接用
   2. 本机有 ArcGIS Pro → 用它的 python（自带 osgeo）
-  3. 都没有 → 在技能目录下建私有 venv，pip 装 rasterio + pyproj
+  3. 都没有 → **不自动装**；等用户点「应用投影」并同意后，才在技能目录建私有
+             venv 装 rasterio + pyproj（约 193 MB）。启动阶段绝不联网。
   4. 装不上 → 明确报错并给出手动方案，不静默失败
+
+渐进式披露：地图框选 / 矢量定范围 / 矢量转换 / 读影像文件头 全部不需要引擎；
+只有「影像转投影」才需要，且由用户显式同意后才下载。
 
 用法：
     python raster_service.py                 # 按需启动，默认监听 127.0.0.1 的自动端口
@@ -100,17 +104,33 @@ def find_gdal_python():
     """按优先级找一个能做栅格重投影的 python 解释器。"""
     cands = []
 
-    # 1) 本进程自己就能用（用户可能已经在 gdal python 里跑）
-    if _probe_gdal_python(sys.executable)[0]:
-        return {"kind": "gdal", "python": sys.executable,
-                "version": _probe_gdal_python(sys.executable)[1]}
+    # 0) 用户显式指定解释器。GDAL_PYTHON=none / off / 0 表示「忽略本机已装的
+    #    GIS 软件」，用于在无 GIS 的机器上复现问题、验证按需安装流程。
+    #    注意：它**不影响**已经装好的私有 venv——那是本技能自己的产物，
+    #    装完就该能用，否则测试时会误判为「装了不起作用」。
+    override = os.environ.get("GDAL_PYTHON", "").strip()
+    skip_system = override.lower() in ("none", "off", "0")
 
-    # 2) 技能私有 venv（之前装好的 rasterio）
+    # 1) 技能私有 venv（本技能自己装的 rasterio，优先于系统 GIS）
     venv_py = os.path.join(VENV_DIR, "Scripts", "python.exe")
     if os.path.exists(venv_py):
         ok, why = _probe_rasterio_python(venv_py)
         if ok:
             return {"kind": "rasterio", "python": venv_py, "version": why}
+
+    if skip_system:
+        return None                          # 不再探测本机 GIS 软件
+
+    if override:
+        if os.path.exists(override) and _probe_gdal_python(override)[0]:
+            return {"kind": "gdal", "python": override,
+                    "version": _probe_gdal_python(override)[1]}
+        return None
+
+    # 2) 本进程自己就能用（用户可能已经在 gdal python 里跑）
+    if _probe_gdal_python(sys.executable)[0]:
+        return {"kind": "gdal", "python": sys.executable,
+                "version": _probe_gdal_python(sys.executable)[1]}
 
     # 3) OSGeo4W / QGIS / conda 里常见的 gdal python
     for exe in (
@@ -145,16 +165,64 @@ def _probe_rasterio_python(exe):
     return False, out.strip()[-160:]
 
 
-def ensure_engine(verbose=True):
-    """保证有一个可用的栅格引擎；缺则装。返回描述 dict。"""
+# ---------------------------------------------------------------- 引擎状态
+# 渐进式披露：服务启动**不再**准备引擎。地图框选、矢量处理、读影像文件头
+# 都在浏览器里完成，根本用不到 GDAL；只有「影像转投影」才需要。
+# 因此引擎状态机如下，页面据此决定要不要提示用户下载：
+#   unknown   —— 还没探测过（刚启动）
+#   ready     —— 有可用引擎
+#   missing   —— 探测过，本机没有，且私有环境也没装
+#   installing—— 正在装（用户已同意）
+#   failed    —— 装过但失败
+ENGINE = {"state": "unknown", "info": None, "error": None, "msg": ""}
+ENGINE_LOCK = threading.Lock()
+ENGINE_EST = {"size_mb": 193, "minutes": "2–3"}
+
+
+def engine_status():
+    """给页面看的精简状态。"""
+    st = dict(ENGINE)
+    st["hint"] = ("影像转换需要在本机安装约 %d MB 的依赖（首次约 %s 分钟），"
+                  "装一次即可长期使用。地图框选、矢量转换不受影响。"
+                  % (ENGINE_EST["size_mb"], ENGINE_EST["minutes"]))
+    return st
+
+
+def probe_engine():
+    """只探测、不安装。用于启动时快速判断。"""
     found = find_gdal_python()
     if found:
+        ENGINE.update(state="ready", info=found, error=None, msg="")
         return found
+    ENGINE.update(state="missing", info=None, error=None, msg="")
+    return None
+
+
+def ensure_engine(verbose=True, force_install=False):
+    """按需准备引擎。force_install=True 时才允许联网安装。
+
+    默认只探测已有引擎；没有就返回 None，由页面弹窗询问用户是否安装。
+    """
+    with ENGINE_LOCK:
+        if ENGINE["state"] == "ready" and ENGINE["info"]:
+            return ENGINE["info"]
+        found = find_gdal_python()
+        if found:
+            ENGINE.update(state="ready", info=found, error=None)
+            return found
+        if not force_install:
+            ENGINE.update(state="missing", info=None)
+            return None
+        ENGINE.update(state="installing", msg="正在下载依赖…")
     if verbose:
-        log("本机没有现成的 GDAL，准备私有环境（首次约 1 分钟，约 50MB）…")
+        log("本机没有现成的 GDAL，开始准备私有环境（约 %d MB，%s 分钟）…"
+            % (ENGINE_EST["size_mb"], ENGINE_EST["minutes"]))
     installer = _ensure_private_venv()
     if installer:
+        ENGINE.update(state="ready", info=installer, error=None, msg="")
         return installer
+    ENGINE.update(state="failed", info=None,
+                  error="依赖安装失败。可改用矢量数据，或安装 QGIS 后再试。")
     raise RuntimeError(
         "没有可用的栅格引擎，自动安装也失败了。\n"
         "可行的替代方案：\n"
@@ -221,41 +289,123 @@ proj, resample, nodata = spec["proj"], spec["resampling"], spec.get("nodata")
 mode = spec.get("mode", "reproject")        # reproject | warp
 compress = spec.get("compress", "LZW")
 
-try:
+# ---------------------------------------------------------------------------
+# 两条执行路径：有 GDAL 绑定（ArcGIS / QGIS / OSGeo4W）优先走 gdal.Warp；
+# 没有则走 rasterio（私有 venv 自动装的，自带 GDAL 动态库）。
+# 早前只写了 osgeo 一条路，导致「自动装 rasterio」的机器上转换必然失败，
+# 探测显示引擎就绪、实际 import osgeo 报错。改动时务必保持两条都在。
+# ---------------------------------------------------------------------------
+RESAMPLE_MAP = {
+    "nearest": "near", "bilinear": "bilinear", "cubic": "cubic",
+    "cubicspline": "cubicspline", "lanczos": "lanczos", "average": "average",
+    "mode": "mode",
+}
+
+
+def _warp_with_osgeo():
     from osgeo import gdal, osr
     gdal.UseExceptions()
     gdal.SetConfigOption("GDAL_PAM_ENABLED", "NO")
-    # 目标坐标系：从 PROJ 串构造，写进 GeoTIFF 的 GeoKeys
     srs = osr.SpatialReference()
     srs.SetFromUserInput(proj)
     srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
-
-    rmap = {
-        "nearest": "near", "bilinear": "bilinear", "cubic": "cubic",
-        "cubicspline": "cubicspline", "lanczos": "lanczos", "average": "average",
-        "mode": "mode",
-    }
-    rname = rmap.get((resample or "bilinear").lower(), "bilinear")
-
+    rname = RESAMPLE_MAP.get((resample or "bilinear").lower(), "bilinear")
     opts = gdal.WarpOptions(
-        format="GTiff",
-        dstSRS=srs,
-        resampleAlg=rname,
+        format="GTiff", dstSRS=srs, resampleAlg=rname,
         creationOptions=["COMPRESS=%s" % compress, "TILED=YES", "BIGTIFF=IF_SAFER"],
         warpOptions=["NUM_THREADS=ALL_CPUS"],
-        srcNodata=nodata, dstNodata=nodata,
-        multithread=True,
+        srcNodata=nodata, dstNodata=nodata, multithread=True,
     )
     ds = gdal.Warp(dst, src, options=opts)
     if ds is None:
         raise RuntimeError("GDAL 未能生成输出（源影像可能没有坐标系或不支持该投影）")
-    w, h = ds.RasterXSize, ds.RasterYSize
-    bands = ds.RasterCount
+    w, h, bands = ds.RasterXSize, ds.RasterYSize, ds.RasterCount
     gt = ds.GetGeoTransform()
     ds = None
+    return w, h, bands, gt[1], abs(gt[5])
 
+
+def _warp_with_rasterio():
+    """用 rasterio 完成重投影。rasterio 自带 GDAL，pip 装好即可用。"""
+    import warnings as _w
+    _w.filterwarnings("ignore")
+    import rasterio
+    from rasterio.warp import calculate_default_transform, reproject as _rj, Resampling
+    from rasterio.crs import CRS
+
+    # rasterio 的 Resampling 名字与 GDAL 略有差异，单独映射
+    rmap = {
+        "nearest": "nearest", "bilinear": "bilinear", "cubic": "cubic",
+        "cubicspline": "cubic_spline", "lanczos": "lanczos",
+        "average": "average", "mode": "mode",
+    }
+    rname = rmap.get((resample or "bilinear").lower(), "bilinear")
+    rs = getattr(Resampling, rname)
+
+    with rasterio.open(src) as sds:
+        if sds.crs is None:
+            raise RuntimeError("源影像没有坐标系信息，无法重投影")
+        dst_crs = CRS.from_user_input(proj)
+        transform, w, h = calculate_default_transform(
+            sds.crs, dst_crs, sds.width, sds.height, *sds.bounds)
+        px = abs(transform.a)
+        py = abs(transform.e)
+        bands = sds.count
+
+        profile = sds.profile.copy()
+        profile.update(crs=dst_crs, transform=transform, width=w, height=h,
+                       driver="GTiff", compress=compress.upper(),
+                       BIGTIFF="IF_SAFER")
+        # GeoTIFF 分块要求块的宽高都是 16 的倍数，而 calculate_default_transform
+        # 给出的宽高常常不满足（会报 "blocks must be multiples of 16"）。
+        # 只在输出足够大时才分块，并显式给合法块尺寸；小图保持条带式。
+        if w >= 512 and h >= 512:
+            profile["tiled"] = True
+            profile["blockxsize"] = 256
+            profile["blockysize"] = 256
+        else:
+            profile["tiled"] = False
+        if nodata is not None:
+            profile["nodata"] = nodata
+
+        with rasterio.open(dst, "w", **profile) as dds:
+            for b in range(1, bands + 1):
+                _rj(source=rasterio.band(sds, b), destination=rasterio.band(dds, b),
+                    src_transform=sds.transform, src_crs=sds.crs,
+                    dst_transform=transform, dst_crs=dst_crs,
+                    src_nodata=nodata, dst_nodata=nodata,
+                    resampling=rs, num_threads=os.cpu_count() or 1)
+    return w, h, bands, px, py
+
+
+try:
+    w, h, bands, px, py = _warp_with_osgeo()
     print(json.dumps({"ok": True, "width": w, "height": h, "bands": bands,
-                      "px": gt[1], "py": abs(gt[5])}))
+                      "px": px, "py": py}))
+except ImportError as e:
+    # osgeo 不可用 -> 换 rasterio 再试一次（这是「自动装了 rasterio」的机器）
+    if "osgeo" in str(e).lower():
+        try:
+            w, h, bands, px, py = _warp_with_rasterio()
+            print(json.dumps({"ok": True, "width": w, "height": h, "bands": bands,
+                              "px": px, "py": py}))
+        except Exception as e2:
+            raw2 = str(e2)
+            low2 = raw2.lower()
+            if "no such file" in low2 or "not found" in low2:
+                msg = "找不到源影像文件，可能已被移动或删除。"
+            elif "crs" in low2 or "coordinate" in low2 or "nodata" in low2 and "none" in low2:
+                msg = "源影像没有坐标系信息，无法重投影。请先用 QGIS 给影像定义坐标系。"
+            elif "proj" in low2:
+                msg = "投影参数无法识别。请在上方重新选一次推荐投影后再试。"
+            else:
+                msg = "转换失败：" + raw2[:300]
+            print(json.dumps({"ok": False, "error": msg, "raw": raw2[:400]}))
+            sys.exit(1)
+    else:
+        print(json.dumps({"ok": False, "error": "转换失败：" + str(e)[:300],
+                          "raw": str(e)[:400]}))
+        sys.exit(1)
 except Exception as e:
     raw = str(e)
     low = raw.lower()
@@ -268,6 +418,9 @@ except Exception as e:
         msg = "源影像没有坐标系信息，无法重投影。请先用 QGIS 给影像定义坐标系。"
     elif "memory" in low:
         msg = "内存不足，影像过大。请先降低分辨率或分块处理。"
+    elif "no module named" in low and "osgeo" in low:
+        msg = ("本机缺少 GDAL 绑定，且 rasterio 也不可用。"
+               "请安装 QGIS（免费，自带 GDAL）后重试，或联系技术支持下装依赖。")
     else:
         msg = "转换失败：" + raw[:300]
     print(json.dumps({"ok": False, "error": msg, "raw": raw[:400]}))
@@ -616,7 +769,26 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/ping":
                 self._send({"ok": True, "version": VERSION,
                             "engine": {k: v for k, v in (self.engine or {}).items() if k != "python"},
+                            "raster": engine_status(),
                             "pid": os.getpid()})
+            elif route == "/engine":
+                # GET /engine              → 查询状态
+                # GET /engine?prepare=1    → 用户已同意，开始装（异步，装完轮询状态）
+                if q.get("prepare") == "1":
+                    if ENGINE["state"] in ("installing",):
+                        return self._send({"ok": True, "raster": engine_status()})
+                    if ENGINE["state"] == "ready":
+                        return self._send({"ok": True, "raster": engine_status()})
+                    def _bg():
+                        try:
+                            ensure_engine(force_install=True)
+                        except Exception:                          # noqa: BLE001
+                            pass
+                    threading.Thread(target=_bg, daemon=True).start()
+                    return self._send({"ok": True, "raster": engine_status()})
+                if ENGINE["state"] == "unknown":
+                    probe_engine()
+                self._send({"ok": True, "raster": engine_status()})
             elif route == "/reproject":
                 self._reproject(q)
             elif route == "/job":
@@ -798,9 +970,18 @@ class Handler(BaseHTTPRequestHandler):
             "mode": q.get("mode", "warp"),
             "compress": q.get("compress", "LZW"),
         }
+        # 引擎按需准备：没有就返回明确状态，让页面弹「是否下载依赖」
+        eng = None
+        if ENGINE["state"] == "ready":
+            eng = ENGINE["info"]
+        if not eng:
+            return self._send({"ok": False, "need_engine": True,
+                               "error": "影像转换需要先准备栅格引擎（约 %d MB）。"
+                                        % ENGINE_EST["size_mb"],
+                               "raster": engine_status()}, 200)
         jid = JOBS.create()
         JOBS.update(jid, src=src, dst=dst, proj=proj)
-        threading.Thread(target=run_job, args=(jid, spec, self.engine["python"]), daemon=True).start()
+        threading.Thread(target=run_job, args=(jid, spec, eng["python"]), daemon=True).start()
         self._send({"ok": True, "job": jid, "dst": dst})
 
     def _reveal(self, path):
@@ -842,9 +1023,17 @@ def main():
     ap.add_argument("--install-only", action="store_true", help="只准备环境，不启动服务")
     args = ap.parse_args()
 
-    engine = ensure_engine()
-    log("栅格引擎: %s %s (%s)" % (engine["kind"], engine["version"], engine["python"]))
+    # 关键：启动只做「探测」，绝不联网安装。
+    # 页面打开、地图框选、矢量转换都不需要 GDAL，不能让用户为此等几分钟。
+    engine = probe_engine()
+    if engine:
+        log("栅格引擎: %s %s (%s)" % (engine["kind"], engine["version"], engine["python"]))
+    else:
+        log("未发现现成 GDAL 引擎。影像转换时页面会提示按需安装（约 %d MB）。"
+            % ENGINE_EST["size_mb"])
     if args.install_only:
+        engine = ensure_engine(force_install=True)
+        log("引擎就绪: %s %s" % (engine["kind"], engine["version"]))
         return 0
 
     Handler.engine = engine
