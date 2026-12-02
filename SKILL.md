@@ -55,6 +55,7 @@ agent_created: true
      - **两条执行路径必须都在**（`WORKER` 里）：有 GDAL 绑定走 `gdal.Warp`；只有 rasterio 走 `rasterio.warp.reproject`。**曾经只写了 osgeo 一条路，导致自动装了 rasterio 的机器上转换必然失败**——探测显示引擎就绪、实际 `import osgeo` 报错。已实测两条路径输出逐像素一致（429×352、像元 29.8679 m、最大差 0.00）
      - **GeoTIFF 分块坑**：rasterio 分支若直接 `tiled=True`，会因 `calculate_default_transform` 算出的宽高不是 16 的倍数而报 `blocks must be multiples of 16`。现在只在 w,h ≥ 512 时分块并显式给 256×256 块尺寸，小图保持条带式
      - **体积与耗时（实测，别再写小数）**：`_venv` 装完约 **193 MB**（不是 50 MB），首次安装 **2–3 分钟**（不是 1 分钟）。删掉 `scripts/_venv` 即可彻底清理，不污染系统 Python
+     - **卸载前先删 `scripts/_venv`**（重要）：那是运行时按需装的依赖目录，不随技能包分发，卸载技能时也不会被自动清理，会在磁盘上留下约 193 MB。删技能前先删除该目录即可回收空间
      - **测试用开关**：`GDAL_PYTHON=none` 启动服务可模拟「本机没有任何 GIS 软件」，用于验证按需安装流程；它不影响已装好的 `scripts/_venv
    - **为什么影像不走浏览器**：内联的 geotiff.js 只实现了 deflate/JPEG 解码，**没有 LZW、PackBits**，而 GDAL/ArcGIS 默认导出的 GeoTIFF 大量用 LZW——浏览器方案会在真实数据上大面积失败。栅格交给本机 GDAL 才可靠
    - **为什么输出 Shapefile 而不是 GeoJSON**：GeoJSON 规范（RFC 7946）要求 WGS84，投影后的 GeoJSON 多数软件会认错坐标系；shapefile 靠同名 .prj 自带坐标系，QGIS / ArcGIS 拖进去就是对的。中文属性值走 UTF-8 + .cpg；中文字段名进不了 dbf（限 10 个 ASCII 字符），退成 COL1/COL2…，对照表写在说明.txt 里
