@@ -5,7 +5,7 @@ display_name_en: Map Projection Wizard
 description: 地图投影向导。生成一个本地单文件网页，用户框定范围（GeoJSON/SHP/GeoTIFF 影像，或在地图上拖拽矩形）并选变形性质（等积/等角/等距/折衷）后，获得推荐投影的名称与参数，并输出 PROJ 字符串、WKT1（Esri）、WKT2（ISO 19162），两个 WKT 均可一键导出 ArcGIS 可用的 .prj。内置国标投影条款卡片与经纬网离线底图。触发词：选投影、投影选择、投影推荐、从影像取范围、projection wizard、确定投影参数、投影 PROJ、投影 WKT、WKT2、.prj、EPSG 坐标系设计。
 description_zh: 拖框定范围、选变形性质，直接给出推荐投影与参数，输出 PROJ / WKT1 / WKT2 并可一键下载 .prj；单文件纯离线，附国标投影条款卡片。
 description_en: Pick the right map projection. Delivers the projection name and parameters, PROJ / WKT1 (Esri) / WKT2 (ISO 19162) strings and one-click .prj export — fully offline, in a single HTML file.
-version: 1.0.0
+version: 1.1.0
 author: gistop
 examples_zh:
   - 我要画一张全国人口密度图，帮我选个投影，给出 PROJ 和 WKT2
@@ -22,7 +22,7 @@ agent_created: true
 
 ## Overview
 
-生成一个离线可用的单文件网页（Leaflet + 可选高德底图），用户在页面上 2 步操作即可确定投影名称及参数，页面直接输出推荐的投影名称、参数、PROJ 字符串、WKT1（Esri）与 WKT2（ISO 19162），两套 WKT 都能一键复制或导出为 .prj，并给出投影预览。投影推荐逻辑忠实复刻 Projection Wizard (projectionwizard.org) v2.1 的选择规则（基于 Snyder 投影选择指南）。
+生成一个可离线运行的单文件网页（Leaflet；底图默认为天地图影像，另备高德、经纬网参考模式），用户框定范围并选择变形性质后，页面直接给出推荐的投影名称与参数、PROJ 字符串、WKT1（Esri）与 WKT2（ISO 19162），两套 WKT 都能一键复制或导出为 .prj，并给出投影预览。投影推荐逻辑忠实复刻 Projection Wizard (projectionwizard.org) v2.1 的选择规则（基于 Snyder 投影选择指南）。
 
 ## When to Use
 
@@ -54,18 +54,22 @@ agent_created: true
    - **为什么两套 WKT 都要**：**WKT2 已是新数据的主流**——2019 年 OGC 政策指令要求新标准一律用 WKT2（并已启动 WKT1 弃用流程）；ArcGIS Pro 3.6+、GDAL/PROJ 3+、QGIS 3.x、PostGIS 的默认输出都是 WKT2。但 WKT1（Esri）尚未消失：ArcMap、shapefile 的 .prj、GeoTools/FME 等存量生态仍靠它。**两套在 Pro 3.6 里都能读**。默认建议用户拿 WKT2；对方用 ArcMap / Pro≤3.5 / 老第三方工具时给 WKT1
    - **例外**：没有 EPSG 方法码的世界伪圆柱投影（Mollweide、Robinson、Eckert IV、Wagner IV/VII、Natural Earth、Winkel Tripel、Patterson、Hammer、Miller、两点等距、横圆柱等积）在 WKT2 里只有方法名字符串，ArcGIS 可能只当自定义投影。这类情况页面会自动在那张卡的 WKT2 问号里加提示，引导用户改用 ESRI WKT1（`PROJECTION["Robinson"]` 等是 Esri 自己的名字，识别最稳）**结果区没有范围摘要块**（制图范围/中心/类型三行已删——范围在地图上一眼可见，类型与变形信息在选项和卡片里都有，再列一遍是重复）
    - 界面上不再有静态说明段落：所有解释都挂在对应标题后的 `?` 提示里（推荐依据、PROJ/WKT 适用软件、参数含义、大地基准怎么选）。新增说明文字时继续用 `data-tip`，不要往界面上铺段落
-4. 底图默认**高德卫星**（更直观），地图右上角显示当前底图名，悬停/点击展开切换 **经纬网 / 卫星 / 矢量**，在预览面板里也能正常出图（原理见「技术细节·抗 CSP」）。**默认的经纬网参考模式完全离线、无任何外部依赖，是唯一对外可放心宣传的模式**；高德瓦片走公开接口，个人使用与内部演示可用，但对外分发/商用请自行确认高德的使用条款（详见「底图合规要求」）
+4. 底图**默认天地图影像**（`state.base = "tdt-img"`），地图右上角按钮直接显示当前底图名，悬停/点击展开竖排下拉，共 7 项：**经纬网 / 卫星（高德）/ 矢量（高德）/ 天地图影像 / 天地图矢量 / ArcGIS 影像（测）/ ArcGIS 街道（测）**，在预览面板里也能正常出图（原理见「技术细节·抗 CSP」）
+   - **天地图不需要用户自备 key**：key 在本项目自建的代理服务器上（详见「底图合规要求」），页面只请求代理地址。这是对外分发时天地图能用起来的关键——用户装完技能直接就有底图
+   - 天地图影像 = `img` + `cia`（影像 + 注记）两层叠加；天地图矢量 = `vec` + `cva`。矢量/注记层在无内容处返回的是 100~200 字节的空白 PNG，属正常现象
    - 底图瓦片全部加载失败时（例如本机完全离线）自动回退到经纬网参考模式并 toast 提示，不会留一张空白地图
-   - 若用户点名要天地图：需要用户自备 key（tianditu.gov.cn 免费申请，浏览器端应用，测试 key 约 7 天有效），但天地图瓦片需要 key 且配额有限，一般没有必要
+   - **经纬网参考模式完全离线、无任何外部依赖，是唯一对外可放心宣传的模式**；高德与天地图瓦片走各自服务，个人使用与内部演示可用，对外分发/商用请确认其服务条款（详见「底图合规要求」）
 5. 页面**没有页脚**：GCJ-02 纠偏说明在地图问号 tip（`EXTENT_TIP`）里，Projection Wizard 署名在「③ 推荐投影」的 tip 里。交付时口头提醒一句即可：底图坐标系是 GCJ-02，页面已自动纠偏，输入框与输出参数始终是 WGS84 真值
 6. 用户提到某国/某行业标准（如 GB/T 45792-2025）时：先查 `references/standards-index.md` 有没有卡片；有则按其规则复核页面给出的投影与参数并在回复中说明差异，无则该标准尚未收录，可请用户提供条款或链接后按 `references/standards-schema.md` 建卡
 
 ## 底图合规要求（重要）
 
-- 白名单图源（均有审图号/合规授权）：**高德（默认接入）**、腾讯、百度、天地图。当前实现用高德的公开瓦片接口 `webrd0{1-4}`（矢量）/`webst0{1-4}`（卫星，`style=6` 影像 + `style=8` 透明路网注记）
+- 白名单图源（均有审图号/合规授权）：**天地图（默认接入）**、高德、腾讯、百度。高德用公开瓦片接口 `webrd0{1-4}`（矢量）/`webst0{1-4}`（卫星，`style=6` 影像 + `style=8` 透明路网注记）；天地图走自建代理，见下一条
 - 默认参考模式：经纬网格 + 赤道/回归线/极圈参考线 + Natural Earth land-110m 陆地轮廓（无国界、无注记的公开自然地理数据）
 - 禁止接入 OSM / Mapbox / Google / Bing / ArcGIS Online 等境外图源；中国范围内内容完整，不得裁剪
-- **天地图影像 / 矢量（`tdt-img` / `tdt-vec`）经自建代理接入**：key 放在服务器（`47.101.79.212`），浏览器只请求 `http://47.101.79.212/tile/{layer}/{z}/{x}/{y}?t=TOKEN`，**拿不到 key**。代理源码在仓库 `tdt_proxy.py`，部署说明见 `deploy/README.md`（systemd + Nginx + 双层缓存）。换服务器只改页面里的 `TDT_BASE`。
+- **天地图影像 / 矢量（`tdt-img` / `tdt-vec`）经自建代理接入**：key 只放在代理服务器（当前为 `47.116.32.196`，配置在 `/etc/tdt-proxy/tdt-proxy.conf`），浏览器只请求 `http://47.116.32.196/tile/{layer}/{z}/{x}/{y}?t=TOKEN`，**拿不到 key**。代理源码在仓库 `tdt_proxy.py`，部署说明见 `deploy/README.md`（systemd + Nginx + 双层缓存）。
+  - 换服务器时，除重新部署代理外，**必须同步改页面里的 `TDT_BASE`**（`assets/index.html` 顶部常量），否则底图整块加载失败
+  - 代理地址与令牌写在页面里（`TDT_BASE` / `TDT_TOKEN`）；令牌只是提高门槛，真要防滥用需在 Nginx 层加来源限制
   - **天地图是 WGS84 直出，不要做 GCJ-02 纠偏**——`gcjOn()` 只对高德（`img`/`vec`）返回 true，把 `tdt-*` 加进去会让范围框整体偏移 100–600m
   - 代理目前是 **HTTP**，若页面在 HTTPS 下打开，浏览器会按混合内容拦掉；`applyBasemap()` 里已加提示。正式对外需给代理配证书
   - 构建代理时踩过两个坑（已写入 `deploy/README.md`）：① `LAYER` 参数必须用裸图层名 `img`，写成 `img_w` 天地图不报错、只返回固定的 4769 字节占位图；② **不能带 `User-Agent`**，带了会被判成浏览器端调用、服务器端 key 返回 403/301013
@@ -90,7 +94,7 @@ agent_created: true
 - **陆地数据格式**：`decodeLand()` 返回的是 **FeatureCollection（每个环一个 Polygon）**，不是单个 MultiPolygon——Leaflet 会把 MultiPolygon 画成一条 path，126 个环共用 nonzero 填充规则会互相抵消，出现"海洋被填、陆地被挖空"的错乱效果
 - **GCJ-02 纠偏**：高德瓦片是火星坐标，页面数据与输出是 WGS84，两者在中国境内差 100–600m。原则是**只在边界转换**：显示时 `GCJ.toGcj()`（范围框 `extentFC`、上传图层 `uplDisplayData()`），拖拽输入时 `GCJ.fromGcj()`（`llWgs()`）。内部 `state.extent` 与所有输出永远是 WGS84 真值。经纬网与陆地轮廓不做转换（世界尺度误差不可见）
 - **零外部依赖：所有库都内联**（Leaflet 147KB + proj4 91KB + shpjs 248KB，成品约 610KB）。原以为 `script-src` 放行 `https:` 就够，实测在用户侧仍会出现 `Uncaught ReferenceError: L is not defined`——外链脚本在面板里并不可靠（网络/缓存/代理任一环节出错就白屏）。现在断网 + `script-src 'self' 'unsafe-inline'` 的环境下也完整可用（瓦片除外，瓦片必须联网）
-- **布局（窄面板优先，改动前先读）**：没有页头、也没有页脚（GCJ-02 说明并进地图问号 tip、Projection Wizard 署名并进③的 tip；`#app` 是单行 grid）。底图切换是贴在地图右上角的 `#mapBar`：按钮 `#baseBtn` **直接显示当前底图名**（"卫星/矢量/经纬网" + 小三角，`#baseBtnText` 由 `applyBasemap()` 同步，**不要换回图标按钮**），`:hover`/`.open`/聚焦展开**竖排下拉** `#baseSeg`，选完 `setBarOpen(false)` 收起——仿百度地图图层切换。下拉动画用 `opacity+translateY` 过渡（`visibility` 单独设 `transition:visibility 0s linear .16s`——收起时延迟隐藏、展开时立即可见；**不要用 `display:none` 切换**，生硬）。**默认底图是卫星**（`state.base:"img"`，HTML 里 `class="on"` 与 footer 初值三处同步）。地图上不要放任何静态说明文字/徽标（曾有「区域（大比例尺）」徽标，已删：结果区摘要里有同样信息）。范围框操作说明是 `addExtentHelpControl()` 加的 **Leaflet 自定义 control**（`.extent-help-ctl`，`position:"topleft"` 排在 zoom 后面 = 缩放按钮正下方的圆框问号），内部 `data-tip` 挂 EXTENT_TIP，`L.DomEvent.disableClickPropagation` 防止点击穿透到地图——**不要改回右下角浮层**（会压住 attribution 版权条）。`#mapStatus` 平时 `hidden`，只在瓦片报错时由 `onTileError()` 显示。说明文字一律用 `data-tip` + 圆形问号，`#tip` 用 fixed 定位（不能用 CSS 伪元素——`#results` 是滚动容器，伪元素会被裁掉）。`@media (max-width:1100px)`（WorkBuddy 右栏就落在这里）切成单列 flex：`#mapWrap` 用 `order:-1` + `position:sticky;top:0` 吸顶、`#main` 成为唯一滚动容器。**不要再给 aside/#results 各自设 `overflow-y:auto`**，嵌套滚动正是旧版「第 2 步要靠滚动条才看得到」的根因
+- **布局（窄面板优先，改动前先读）**：没有页头、也没有页脚（GCJ-02 说明并进地图问号 tip、Projection Wizard 署名并进③的 tip；`#app` 是单行 grid）。底图切换是贴在地图右上角的 `#mapBar`：按钮 `#baseBtn` **直接显示当前底图名**（"天地图影像/天地图矢量/卫星/矢量/经纬网/ArcGIS影像/ArcGIS街道" + 小三角，`#baseBtnText` 由 `applyBasemap()` 里的 `short` 映射同步，**不要换回图标按钮**），`:hover`/`.open`/聚焦展开**竖排下拉** `#baseSeg`，选完 `setBarOpen(false)` 收起——仿百度地图图层切换。下拉动画用 `opacity+translateY` 过渡（`visibility` 单独设 `transition:visibility 0s linear .16s`——收起时延迟隐藏、展开时立即可见；**不要用 `display:none` 切换**，生硬）。**默认底图是天地图影像**（`state.base:"tdt-img"`，需与 HTML 里 `class="on"`、`#baseBtnText` 初值三处同步改，漏一处就会出现按钮文字与画面不一致）。地图上不要放任何静态说明文字/徽标（曾有「区域（大比例尺）」徽标，已删：结果区摘要里有同样信息）。范围框操作说明是 `addExtentHelpControl()` 加的 **Leaflet 自定义 control**（`.extent-help-ctl`，`position:"topleft"` 排在 zoom 后面 = 缩放按钮正下方的圆框问号），内部 `data-tip` 挂 EXTENT_TIP，`L.DomEvent.disableClickPropagation` 防止点击穿透到地图——**不要改回右下角浮层**（会压住 attribution 版权条）。`#mapStatus` 平时 `hidden`，只在瓦片报错时由 `onTileError()` 显示。说明文字一律用 `data-tip` + 圆形问号，`#tip` 用 fixed 定位（不能用 CSS 伪元素——`#results` 是滚动容器，伪元素会被裁掉）。`@media (max-width:1100px)`（WorkBuddy 右栏就落在这里）切成单列 flex：`#mapWrap` 用 `order:-1` + `position:sticky;top:0` 吸顶、`#main` 成为唯一滚动容器。**不要再给 aside/#results 各自设 `overflow-y:auto`**，嵌套滚动正是旧版「第二个区块要靠滚动条才看得到」的根因
 - **启动必须容错**：`initMap()` 包在 try/catch 里，缺库只显示常驻提示条 `showBanner()`，**绝不能让地图异常中断 `bindUI()/renderResults()`**
 - 改完这三个库的行为`loadScript()` / `ensureShp()` 仍保留，作为"有人删掉内联块"时的 CDN 兜底
 - **proj4js 坑位（务必注意）**：proj4 对原始 PROJ 字符串不设 `x_0/y_0` 默认值，Albers/LAEA/Mollweide/LCC 等不加 `+x_0=0 +y_0=0` 会算出 NaN。页面向用户输出的 PROJ 字符串无需带这两项（PROJ/GDAL 默认为 0），但所有内部 proj4 调用（预览 `makeForward`、圆锥有效性 `conicCheck`）都在副本上显式补 0；`proj4(str)` 返回的是 `{forward, inverse}` 对象，`forward([lon, lat])` 输入单位为度
@@ -102,7 +106,7 @@ agent_created: true
 
 - **推荐逻辑来源**：忠实复刻 Bojan Šavrič / Bernhard Jenny 的 [Projection Wizard](https://projectionwizard.org) v2.1 选择规则（基于 John P. Snyder《Map Projections: A Working Manual》的投影选择指南），原实现以 **CC BY** 发布。**任何对外分发（GitHub、博客、课程）必须在 README 与页面内保留署名**，页面内的署名在「③ 推荐投影」问号 tip（`projectionwizard.org，CC BY；本页为离线重实现`）
 - **代码许可**：本仓库代码 MIT；文档与规则卡片 CC BY 4.0（见仓库 `LICENSE` / `NOTICE.md`）
-- **第三方数据**：Natural Earth land-110m（公有领域）、Leaflet 1.9.4（BSD-2）、proj4js 2.11（MIT）、shpjs（MIT）、高德瓦片（© 高德，页内已保留 attribution）
+- **第三方数据**：Natural Earth land-110m（公有领域）、Leaflet 1.9.4（BSD-2）、proj4js 2.11（MIT）、shpjs（MIT）、高德瓦片（© 高德）、天地图瓦片（© 天地图，页内已保留 attribution）
 - **国标卡片**：只摘录投影相关条款 + 出处指针，不放标准原文 PDF；引用时注明标准号与条款号
 
 ## Resources
